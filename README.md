@@ -5,7 +5,7 @@
 <br/>
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Rust: 1.80+](https://img.shields.io/badge/Rust-1.80%2B-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![Rust: 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![FastCDC: v2020](https://img.shields.io/badge/Chunking-FastCDC%20v2020-00E5FF.svg?style=flat-square)](https://ieeexplore.ieee.org/document/9055082)
 [![Hashing: BLAKE3](https://img.shields.io/badge/Hasher-BLAKE3%20(~7GB%2Fs)-00E676.svg?style=flat-square)](https://github.com/BLAKE3-team/BLAKE3)
 [![Transport: QUIC](https://img.shields.io/badge/Transport-Quinn%20QUIC%20(TLS%201.3)-8B5CF6.svg?style=flat-square)](https://github.com/quinn-rs/quinn)
@@ -84,250 +84,87 @@ The user inspects side-by-side diff hunks in the Synapse UI and chooses an expli
 
 ### Core Subsystems
 
-* **FastCDC Chunker ([`src/chunker/`](src/chunker/mod.rs))**: Implements normalized rolling Gear hashing with minimum 64 KiB, target 512 KiB, and maximum 2048 KiB chunk sizes.
-* **Content-Addressable Storage ([`src/storage/`](src/storage/mod.rs))**: Deduplicated chunk store in `.synapse/blocks/` with SQLite reference-counted indexing in Write-Ahead Logging (`WAL`) mode.
-* **Merkle Revision DAG ([`src/dag/`](src/dag/mod.rs))**: Causality graph tracking parent hashes, manifest Merkle roots, sequence counters, author device fingerprints, and BFS LCA resolution.
-* **P2P Transport ([`src/p2p/`](src/p2p/mod.rs))**: Quinn-powered QUIC multiplexed transport with TLS 1.3, Ed25519 node identities, and local UDP peer discovery on port `21027`.
-* **Local Control Plane ([`src/api/`](src/api/mod.rs))**: Embedded Axum HTTP REST and WebSocket server running on `127.0.0.1:9090` for IPC communication with desktop and mobile user interfaces.
+| Module | Responsibility |
+|---|---|
+| [`src/chunker/`](src/chunker/mod.rs) | FastCDC v2020 content-defined chunking (64 KiB min / 512 KiB avg / 2048 KiB max) with BLAKE3 chunk hashes |
+| [`src/storage/`](src/storage/mod.rs) | Bundled SQLite (WAL) metadata index, deduplicated content-addressable block store in `.synapse/blocks/`, reference-counted GC, quarantine staging |
+| [`src/dag/`](src/dag/mod.rs) | Merkle revision DAG: parent hashes, manifest roots, sequence counters, author fingerprints, BFS lowest-common-ancestor lookup |
+| [`src/conflict/`](src/conflict/mod.rs) | Line-level diff3 merge, hunk classification, and the auto-merge → quarantine → manual resolution pipeline |
+| [`src/engine/`](src/engine/mod.rs) | Filesystem watcher and file lifecycle, atomic writes, `.synapseignore` / `.stignore` matching, file versioning (`TrashCan`, `Simple`, `Staggered`) |
+| [`src/p2p/`](src/p2p/mod.rs) | Quinn QUIC transport (TLS 1.3, certificate-pinned peers), Ed25519 identities with Syncthing-style Device IDs, LAN discovery, STUN / UPnP / NAT-PMP traversal, encrypted relay fallback, rarest-first swarm scheduling, token-bucket bandwidth limits, chunk-level AEAD for untrusted storage nodes |
+| [`src/state/`](src/state/mod.rs) | Explicit state machines for folders, peers, conflicts, pairing, folder offers, relay sessions and engine lifecycle |
+| [`src/api/`](src/api/mod.rs) | Axum REST + WebSocket control plane on `127.0.0.1:9090` |
+| [`src/telemetry.rs`](src/telemetry.rs) | Non-blocking logging (text or JSON), optional daily-rotated log files |
 
 ---
 
-## Local Control Plane: REST & WebSocket API Documentation
+## Local Control Plane API
 
-The Synapse Core daemon exposes an internal HTTP and WebSocket API on `127.0.0.1:9090` (configurable via `--addr` and `--port`). All endpoints are CORS-enabled for web and desktop UI integration.
+The daemon exposes a REST + WebSocket API on `127.0.0.1:9090` (change with `--addr` / `--port`;
+`--port 0` picks a free port and publishes it in `<home>/runtime.json`). All endpoints are
+CORS-enabled. If the daemon was started with `--token` / `SYNAPSE_TOKEN`, send
+`Authorization: Bearer <token>`.
 
-### Base URL & Headers
+Base path: `http://127.0.0.1:9090/api/v1`. Most endpoints are also served under
+Syncthing-style `/rest/...` paths for drop-in client compatibility.
+
+| Area | Endpoints |
+|---|---|
+| **System** | `GET /system/status` · `GET /system/version` · `GET /system/ping` · `POST /system/shutdown` · `POST /system/restart` · `POST /system/gc` · `GET /system/statemachines` · `GET /connections` |
+| **Folders** | `GET, POST /folders` · `DELETE /folders/:id` · `POST /folders/:id/{pause,resume,rescan}` · `GET /folders/:id/{status,completion}` · `GET /folders/:id/devices` · `/folders/:id/devices/:device_id` · `GET, POST /folders/:id/ignores` |
+| **Devices** | `GET, POST /devices` · `GET, DELETE /devices/:id` · `POST /devices/:id/{pause,resume}` |
+| **Pairing & invitations** | `GET /cluster/pending/devices` · `POST /cluster/pending/devices/:id/{accept,reject}` · `GET /cluster/pending/folders` · `POST /cluster/pending/folders/:id/{accept,reject}` · `/cluster/rejected/{devices,folders}[/:id]` |
+| **Conflicts** | `GET /conflicts` · `GET /conflicts/:id` · `GET /conflicts/:id/{base,local,remote,diff}` · `POST /conflicts/:id/{resolve,ignore,reopen}` |
+| **Events** | `WS /events` |
+
+### Example: register a folder
+
 ```http
-http://127.0.0.1:9090/api/v1
+POST /api/v1/folders
 Content-Type: application/json
-```
-If started with `--token <token>`, include the authorization header:
-```http
-Authorization: Bearer <token>
-```
 
----
-
-### Endpoints Overview
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/system/status` | Engine uptime, peer count, memory footprint, sync state |
-| `GET` | `/folders` | List configured sync folders, paths, and status |
-| `POST` | `/folders` | Register a new monitored folder with custom policy |
-| `GET` | `/conflicts` | List active quarantined conflicts awaiting resolution |
-| `GET` | `/conflicts/:id` | Get metadata for a specific quarantined conflict |
-| `GET` | `/conflicts/:id/base` | Fetch raw text/binary of the Lowest Common Ancestor |
-| `GET` | `/conflicts/:id/local` | Fetch raw text/binary of the current local disk file |
-| `GET` | `/conflicts/:id/remote` | Fetch raw text/binary of the quarantined remote file |
-| `GET` | `/conflicts/:id/diff` | Get structured 3-way diff hunks (`base`, `local`, `remote`) |
-| `POST` | `/conflicts/:id/resolve` | Submit user decision (`ACCEPT_LOCAL`, `ACCEPT_REMOTE`, `CUSTOM_MERGE`, `KEEP_BOTH`) |
-| `WS` | `/events` | Bi-directional WebSocket stream for real-time notifications |
-
----
-
-### 1. System Status
-Retrieves daemon health, device identity, connected peer count, and resource utilization.
-
-* **Endpoint:** `GET /api/v1/system/status`
-* **Response:** `200 OK`
-
-```json
-{
-  "device_id": "d51dd80953132f4cbd8a751f5294f5a361a1af85f3c65aad2c2191b8f4f4b864",
-  "uptime_seconds": 1420,
-  "peer_count": 2,
-  "sync_state": "IDLE",
-  "version": "1.0.0",
-  "monitored_folders_count": 3,
-  "pending_conflicts_count": 1,
-  "memory_footprint_bytes": 10485760
-}
-```
-
----
-
-### 2. Monitored Folders
-
-#### List Folders
-* **Endpoint:** `GET /api/v1/folders`
-* **Response:** `200 OK`
-
-```json
-[
-  {
-    "folder_id": "notes_vault",
-    "local_path": "/home/user/Notes",
-    "conflict_policy": "THREE_WAY_AUTO",
-    "is_paused": false,
-    "files_count": 142
-  }
-]
-```
-
-#### Register Folder
-Registers a directory for continuous synchronization and starts the background filesystem watcher.
-
-* **Endpoint:** `POST /api/v1/folders`
-* **Request Body:**
-```json
 {
   "folder_id": "notes_vault",
   "local_path": "/home/user/Notes",
-  "conflict_policy": "THREE_WAY_AUTO"
-}
-```
-* **Conflict Policies:** `THREE_WAY_AUTO` (default), `LWW` (Last-Write-Wins), `MANUAL`.
-* **Response:** `201 Created`
-
----
-
-### 3. Conflict Inspection
-
-#### List Pending Conflicts
-Returns all files currently staged in virtual quarantine awaiting resolution.
-
-* **Endpoint:** `GET /api/v1/conflicts`
-* **Response:** `200 OK`
-
-```json
-[
-  {
-    "conflict_id": "cnf_8f93e1a0",
-    "folder_id": "notes_vault",
-    "relative_path": "projects/spec.md",
-    "base_revision": "rev_root_001",
-    "local_revision": "rev_local_002",
-    "remote_revision": "rev_remote_003",
-    "staged_payload_path": "/home/user/.synapse/quarantine/cnf_8f93e1a0.md",
-    "status": "PENDING",
-    "detected_at": 1730560120000000000
-  }
-]
-```
-
-#### Fetch Raw Versions
-* `GET /api/v1/conflicts/:id/base` $\rightarrow$ Returns the Lowest Common Ancestor content (`Content-Type: text/plain` or octet-stream).
-* `GET /api/v1/conflicts/:id/local` $\rightarrow$ Returns the current disk version.
-* `GET /api/v1/conflicts/:id/remote` $\rightarrow$ Returns the quarantined incoming version.
-
-#### Inspect 3-Way Diff Hunks
-Returns pre-computed diff hunks ready for side-by-side rendering in visual UI diff dialogs.
-
-* **Endpoint:** `GET /api/v1/conflicts/:id/diff`
-* **Response:** `200 OK`
-
-```json
-{
-  "conflict_id": "cnf_8f93e1a0",
-  "folder_id": "notes_vault",
-  "relative_path": "projects/spec.md",
-  "base": "# Spec\nTimeout: 30\n",
-  "local": "# Spec\nTimeout: 60\n",
-  "remote": "# Spec\nTimeout: 120\n",
-  "hunks": [
-    {
-      "hunk_type": "UNCHANGED",
-      "base_lines": ["# Spec"],
-      "local_lines": ["# Spec"],
-      "remote_lines": ["# Spec"]
-    },
-    {
-      "hunk_type": "CONFLICT",
-      "base_lines": ["Timeout: 30"],
-      "local_lines": ["Timeout: 60"],
-      "remote_lines": ["Timeout: 120"]
-    }
-  ]
+  "conflict_policy": "THREE_WAY_AUTO",
+  "sync_mode": "SendReceive",
+  "pull_order": "SmallestFirst",
+  "versioning_type": "Staggered",
+  "versioning_keep_days": 30
 }
 ```
 
-* **Hunk Types:** `UNCHANGED`, `LOCAL_CHANGE`, `REMOTE_CHANGE`, `IDENTICAL_CHANGE`, `CONFLICT`.
+| Field | Accepted values |
+|---|---|
+| `conflict_policy` | `THREE_WAY_AUTO` (default), `LWW`, `MANUAL` |
+| `sync_mode` | `SendReceive`, `SendOnly`, `ReceiveOnly` |
+| `pull_order` | `Alphabetical`, `SmallestFirst`, `LargestFirst`, `NewestFirst`, `OldestFirst` |
+| `versioning_type` | `None`, `TrashCan`, `Simple`, `Staggered` |
 
----
+Unknown values are rejected with `400` and a body listing the allowed values.
 
-### 4. Conflict Resolution
-Submits a user decision to reconcile a quarantined conflict.
+### Example: resolve a conflict
 
-* **Endpoint:** `POST /api/v1/conflicts/:id/resolve`
+```http
+POST /api/v1/conflicts/cnf_8f93e1a0/resolve
+Content-Type: application/json
 
-#### Option A: Accept Local
-Keeps the local disk copy unchanged and purges the quarantine staging entry.
-```json
-{
-  "action": "ACCEPT_LOCAL"
-}
+{ "action": "CUSTOM_MERGE", "merged_content": "# Spec\nTimeout: 90\n" }
 ```
 
-#### Option B: Accept Remote
-Replaces the local disk copy with the quarantined version atomically and indexes the remote revision.
-```json
-{
-  "action": "ACCEPT_REMOTE"
-}
-```
+`action` is one of `ACCEPT_LOCAL`, `ACCEPT_REMOTE`, `CUSTOM_MERGE` (requires
+`merged_content`), or `KEEP_BOTH`.
 
-#### Option C: Custom Merge (UI Combined Draft)
-Writes custom merged text submitted from the UI editor to disk and creates a 2-parent merge revision.
-```json
-{
-  "action": "CUSTOM_MERGE",
-  "merged_content": "# Spec\nTimeout: 90\n"
-}
-```
+### WebSocket events
 
-#### Option D: Keep Both
-Preserves the local file and saves the remote version alongside non-destructively (`spec.conflict-cnf_8f93e1a0.md`).
-```json
-{
-  "action": "KEEP_BOTH"
-}
-```
+Connect to `ws://127.0.0.1:9090/api/v1/events`. Messages are `{ "event": "<TYPE>", "data": {...} }`:
 
-* **Response:** `200 OK`
+`CONFLICT_DETECTED`, `CONFLICT_RESOLVED`, `FOLDER_STATE_CHANGED`, `FOLDER_SCAN_PROGRESS`,
+`DOWNLOAD_PROGRESS`, `ITEM_FINISHED`, `SYNC_STARTED`, `SYNC_COMPLETED`, `DEVICE_PAIRED`,
+`PEER_CONNECTED`, `PEER_DISCONNECTED`. Send `"ping"` to get `"pong"`.
 
----
-
-### 5. WebSocket Event Stream
-Clients connect to receive bi-directional real-time event updates.
-
-* **Endpoint:** `ws://127.0.0.1:9090/api/v1/events`
-
-#### Event: Conflict Detected (`CONFLICT_DETECTED`)
-Emitted immediately when an overlapping conflict or binary collision is quarantined:
-```json
-{
-  "event": "CONFLICT_DETECTED",
-  "data": {
-    "conflict_id": "cnf_8f93e1a0",
-    "folder_id": "notes_vault",
-    "relative_path": "projects/spec.md",
-    "mime_type": "text/markdown",
-    "local_version": {
-      "author": "Desktop-Workstation",
-      "mtime": 1730560000,
-      "size": 4210
-    },
-    "remote_version": {
-      "author": "Pixel-8-Mobile",
-      "mtime": 1730560120,
-      "size": 4350
-    },
-    "auto_merge_attempted": true,
-    "overlapping_lines_count": 1
-  }
-}
-```
-
-#### Additional Events
-* `FILE_CHANGED`: `{ "folder_id": "...", "relative_path": "...", "revision": "..." }`
-* `CONFLICT_RESOLVED`: `{ "conflict_id": "...", "action": "ACCEPT_LOCAL" }`
-* `SYNC_STARTED`: `{ "folder_id": "..." }`
-* `SYNC_COMPLETED`: `{ "folder_id": "...", "files_synced": 5 }`
-* `PEER_CONNECTED`: `{ "peer_id": "...", "addr": "192.168.1.42:9190" }`
-* `PEER_DISCONNECTED`: `{ "peer_id": "..." }`
-
-Ping / Pong is supported by sending the text message `"ping"`, which returns `"pong"`.
+Request/response bodies, error formats and every event payload are documented in
+**[docs/api-endpoints.md](docs/api-endpoints.md)**.
 
 ---
 
@@ -340,7 +177,7 @@ Build the stripped, standalone executable:
 ```bash
 ./scripts/build-desktop.sh
 ```
-* **Output:** [`bin/synapse-core`](bin/synapse-core) (**~9 MB** on x86_64 Linux; stripped, thin-LTO).
+* **Output:** `bin/synapse-core` (`.exe` on Windows; **~9 MB** on x86_64 Linux; stripped, thin-LTO).
 * **Execution in Kotlin Desktop:**
   ```kotlin
   val process = ProcessBuilder(
@@ -399,8 +236,9 @@ Verify the entire engine, REST API, watcher, and conflict resolution in a single
 ```
 
 ### 2. Run the Test Suite
+Requires Rust 1.89 or newer.
 ```bash
-cargo test -- --nocapture
+cargo test
 ```
 
 ### 3. Start the Daemon Manually
@@ -413,6 +251,12 @@ cargo test -- --nocapture
 
 # Register a folder via CLI:
 ./bin/synapse-core folders add -i notes_vault -p ~/Notes --policy THREE_WAY_AUTO
+
+# Pair devices: print this device's ID, add a peer, approve incoming requests
+./bin/synapse-core devices id
+./bin/synapse-core devices add -i <DEVICE-ID> -n "Laptop"
+./bin/synapse-core devices pending
+./bin/synapse-core devices accept -i <DEVICE-ID>
 ```
 
 ---
@@ -427,22 +271,44 @@ Usage: synapse-core [OPTIONS] [COMMAND]
 Commands:
   run        Start the continuous synchronization daemon (default)
   status     Query status of the running Synapse Core daemon
-  folders    Manage synchronized folders
-  conflicts  Inspect or resolve quarantined conflicts
+  folders    Manage synchronized folders              (list | add)
+  conflicts  Inspect or resolve quarantined conflicts (list | diff | resolve)
+  devices    Manage cluster devices and pairing       (id | list | pending | accept | reject | add)
+  gc         Trigger garbage collection of orphaned CAS blocks
   help       Print this message or the help of the given subcommand(s)
 
 Options:
-  -H, --home <HOME>          Synapse root home directory [env: SYNAPSE_HOME=]
-  -c, --config <CONFIG>      Optional configuration file path
-  -a, --addr <ADDR>          Control plane HTTP & WS bind address [default: 127.0.0.1]
-  -p, --port <PORT>          Control plane HTTP & WS port [default: 9090]
-      --p2p-port <PORT>      P2P QUIC transport listening port [default: 9190]
-      --discovery-port <P>   Local UDP discovery broadcast port [default: 21027]
-      --token <TOKEN>        Security authentication token [env: SYNAPSE_TOKEN=]
-      --device-name <NAME>   Custom human-readable device name
-  -h, --help                 Print help
-  -V, --version              Print version
+  -H, --home <HOME>            Root directory for database, quarantine and CAS blocks [env: SYNAPSE_HOME]
+  -a, --addr <ADDR>            Control plane bind address [default: 127.0.0.1]
+  -p, --port <PORT>            Control plane port; 0 = pick a free port (see runtime.json) [default: 9090]
+      --p2p-port <PORT>        P2P QUIC listening port [default: 9190]
+      --discovery-port <PORT>  LAN UDP discovery port [default: 21027]
+      --token <TOKEN>          API authentication token [env: SYNAPSE_TOKEN]
+      --device-name <NAME>     Human-readable device name [env: SYNAPSE_DEVICE_NAME]
+      --log-level <FILTER>     RUST_LOG-style filter [env: SYNAPSE_LOG] [default: info]
+      --log-format <FORMAT>    text | json [env: SYNAPSE_LOG_FORMAT] [default: text]
+      --log-dir <DIR>          Also write daily-rotated log files here [env: SYNAPSE_LOG_DIR]
+      --log-max-files <N>      Rotated log files to keep [default: 7]
+      --quiet                  Do not log to stdout
+      --exit-with-parent       Exit when the parent process dies [env: SYNAPSE_EXIT_WITH_PARENT]
+      --exit-on-stdin-close    Exit when stdin is closed
+  -h, --help                   Print help
+  -V, --version                Print version
 ```
+
+Exit codes and the full process contract for embedding apps are in
+[docs/android.md](docs/android.md#3-engine-process-contract).
+
+---
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/api-endpoints.md](docs/api-endpoints.md) | Full REST & WebSocket specification, Syncthing compatibility matrix |
+| [docs/android.md](docs/android.md) | Building, packaging and running the engine inside an Android app |
+| [docs/state-machines.md](docs/state-machines.md) | State machine inventory and design rules |
+| [docs/release-pipeline.md](docs/release-pipeline.md) | CI, cross-platform release builds, consuming releases |
 
 ---
 
