@@ -38,6 +38,7 @@ use tracing::{info, warn};
 use crate::conflict::diff3::{self, DiffHunk};
 use crate::conflict::{CoreEvent, ResolveRequest};
 use crate::engine::SyncEngine;
+use crate::p2p::{pairing::PairingRequest, P2PManager};
 use crate::state::runtime::EngineLifecycleState;
 use crate::state::{DevicePairingState, FolderOfferState, FolderSyncState};
 use crate::storage::{DeviceRecord, FolderRecord, PeerConnectionMetrics};
@@ -50,6 +51,7 @@ pub struct AppState {
     pub auth_token: Option<String>,
     pub peer_count: Arc<std::sync::atomic::AtomicUsize>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
+    pub pairing: Option<Arc<P2PManager>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -184,6 +186,7 @@ impl ApiServer {
                 auth_token,
                 peer_count,
                 shutdown_tx: None,
+                pairing: None,
             },
             bind_addr,
         }
@@ -191,6 +194,11 @@ impl ApiServer {
 
     pub fn with_shutdown_tx(mut self, shutdown_tx: watch::Sender<bool>) -> Self {
         self.state.shutdown_tx = Some(shutdown_tx);
+        self
+    }
+
+    pub fn with_pairing(mut self, manager: Arc<P2PManager>) -> Self {
+        self.state.pairing = Some(manager);
         self
     }
 
@@ -276,6 +284,10 @@ impl ApiServer {
             .route("/api/v1/devices/:id/pause", post(pause_device))
             .route("/api/v1/devices/:id/resume", post(resume_device))
             .route("/api/v1/cluster/pending/devices", get(list_pending_devices))
+            .route(
+                "/api/v1/cluster/pairing/requests",
+                get(list_pending_devices).post(request_pairing),
+            )
             .route("/rest/cluster/pending/devices", get(list_pending_devices))
             .route(
                 "/api/v1/cluster/pending/devices/:id/accept",
@@ -1075,6 +1087,12 @@ async fn remove_device(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    if let Some(pairing) = &state.pairing {
+        return match pairing.remove_paired_device(&id).await {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+        };
+    }
     match state.sync_engine.storage().remove_device(&id) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -1172,9 +1190,25 @@ async fn resume_device(
 // =============================================================================
 
 async fn list_pending_devices(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(pairing) = &state.pairing {
+        return Json(pairing.pending_pairing_requests().await).into_response();
+    }
     match state.sync_engine.storage().list_pending_devices() {
         Ok(p) => Json(p).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn request_pairing(
+    State(state): State<AppState>,
+    Json(request): Json<PairingRequest>,
+) -> impl IntoResponse {
+    let Some(pairing) = state.pairing else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match pairing.request_pairing(request).await {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     }
 }
 
@@ -1182,6 +1216,13 @@ async fn accept_pending_device(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    if let Some(pairing) = &state.pairing {
+        return match pairing.accept_pairing_request(&id).await {
+            Ok(true) => StatusCode::OK.into_response(),
+            Ok(false) => StatusCode::NOT_FOUND.into_response(),
+            Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+        };
+    }
     match check_pairing_transition(&state, &id, DevicePairingState::Paired) {
         PairingCheck::Reject(resp) => return resp,
         PairingCheck::AlreadyThere => return StatusCode::OK.into_response(),
@@ -1214,6 +1255,13 @@ async fn reject_pending_device(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
+    if let Some(pairing) = &state.pairing {
+        return if pairing.dismiss_pairing_request(&id).await {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        };
+    }
     match check_pairing_transition(&state, &id, DevicePairingState::Rejected) {
         PairingCheck::Reject(resp) => return resp,
         PairingCheck::AlreadyThere => return StatusCode::OK.into_response(),

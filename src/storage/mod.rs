@@ -685,10 +685,19 @@ impl StorageEngine {
     // =========================================================================
 
     pub fn add_device(&self, device: &DeviceRecord) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
+        self.add_device_with_shares(device, &[])
+    }
+
+    pub(crate) fn add_device_with_shares(
+        &self,
+        device: &DeviceRecord,
+        folders: &[String],
+    ) -> SqlResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         let addrs_json =
             serde_json::to_string(&device.addresses).unwrap_or_else(|_| "[]".to_string());
-        conn.execute(
+        tx.execute(
             "INSERT INTO devices (
                 device_id, name, addresses, is_paused, is_trusted, introducer, cert_name, created_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -711,15 +720,22 @@ impl StorageEngine {
             ],
         )?;
         // Explicitly adding a device overrides an earlier rejection / pending request.
-        conn.execute(
+        tx.execute(
             "DELETE FROM rejected_devices WHERE device_id = ?1",
             params![device.device_id],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM pending_devices WHERE device_id = ?1",
             params![device.device_id],
         )?;
-        Ok(())
+        for folder in folders {
+            tx.execute(
+                "INSERT OR IGNORE INTO folder_devices (folder_id, device_id)
+                 SELECT folder_id, ?2 FROM folders WHERE folder_id = ?1",
+                params![folder, device.device_id],
+            )?;
+        }
+        tx.commit()
     }
 
     pub fn list_devices(&self) -> SqlResult<Vec<DeviceRecord>> {

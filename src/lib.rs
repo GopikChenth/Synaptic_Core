@@ -246,7 +246,27 @@ impl InstanceLock {
             .read(true)
             .write(true)
             .open(&path)?;
-        match file.try_lock() {
+        #[cfg(target_os = "android")]
+        let lock_result = {
+            use std::os::fd::AsRawFd;
+
+            // Rust's File::try_lock is unsupported on Android. Bionic provides flock.
+            // SAFETY: file owns this open descriptor for the lifetime of the instance lock.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                Ok(())
+            } else {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    Err(std::fs::TryLockError::WouldBlock)
+                } else {
+                    Err(std::fs::TryLockError::Error(error))
+                }
+            }
+        };
+        #[cfg(not(target_os = "android"))]
+        let lock_result = file.try_lock();
+
+        match lock_result {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(StartupError::AlreadyRunning {
@@ -439,6 +459,7 @@ impl SynapseCore {
             self.peer_count.clone(),
         )
         .with_shutdown_tx(self.shutdown_tx.clone())
+        .with_pairing(self.p2p_manager.clone())
         .bind()
         .await
         .map_err(|source| StartupError::ApiBind {

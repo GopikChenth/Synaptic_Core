@@ -48,6 +48,7 @@ impl Harness {
             auth_token: None,
             peer_count: Arc::new(AtomicUsize::new(0)),
             shutdown_tx: None,
+            pairing: None,
         });
         Self {
             dir,

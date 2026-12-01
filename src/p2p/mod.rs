@@ -9,6 +9,7 @@
 pub mod crypto;
 pub mod identity;
 pub mod nat;
+pub mod pairing;
 pub mod relay;
 pub mod swarm;
 pub mod throttle;
@@ -19,7 +20,7 @@ pub use throttle::{BandwidthLimiter, RateLimiter};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -128,6 +129,8 @@ pub struct P2PManager {
     peers: Arc<Mutex<HashMap<String, PeerInfo>>>,
     peer_count: Arc<AtomicUsize>,
     event_sender: broadcast::Sender<CoreEvent>,
+    discovery_port: Arc<AtomicU16>,
+    pairings: Arc<Mutex<pairing::Pairings>>,
 }
 
 fn bind_discovery_socket(port: u16) -> Result<UdpSocket, Box<dyn std::error::Error + Send + Sync>> {
@@ -163,6 +166,8 @@ impl P2PManager {
             peers: Arc::new(Mutex::new(HashMap::new())),
             peer_count,
             event_sender,
+            discovery_port: Arc::new(AtomicU16::new(0)),
+            pairings: Arc::new(Mutex::new(pairing::Pairings::default())),
         }
     }
 
@@ -284,6 +289,7 @@ impl P2PManager {
         let storage_listener = self.sync_engine.storage().clone();
         let storage_announcer = self.sync_engine.storage().clone();
         let presence = self.sync_engine.peer_presence().clone();
+        let pairing_listener = self.clone();
 
         tokio::spawn(async move {
             let socket = match bind_discovery_socket(discovery_port) {
@@ -297,33 +303,38 @@ impl P2PManager {
                 }
             };
 
-            let mut buf = [0u8; 2048];
+            pairing_listener
+                .discovery_port
+                .store(discovery_port, Ordering::Relaxed);
+            let mut buf = [0u8; 4096];
             loop {
                 if let Ok((len, src_addr)) = socket.recv_from(&mut buf).await {
+                    if let Ok(packet) =
+                        serde_json::from_slice::<pairing::SignedMessage>(&buf[..len])
+                    {
+                        if let Err(error) = pairing_listener
+                            .handle_pairing_message(packet, src_addr.ip())
+                            .await
+                        {
+                            warn!("Could not apply pairing message: {error}");
+                        }
+                        continue;
+                    }
                     if let Ok(peer) = serde_json::from_slice::<DiscoveredPeer>(&buf[..len]) {
                         if peer.device_id != device_id {
                             let mut peer_addr = src_addr;
                             peer_addr.set_port(peer.p2p_port);
 
-                            let is_paired = match storage_listener.get_device(&peer.device_id) {
-                                Ok(Some(dev)) => {
-                                    if dev.is_paused {
-                                        continue;
-                                    }
-                                    true
-                                }
+                            match storage_listener.get_device(&peer.device_id) {
+                                Ok(Some(dev)) if dev.is_trusted && !dev.is_paused => {}
+                                Ok(Some(_)) => continue,
                                 Ok(None) => {
-                                    Self::stage_pending_peer(
-                                        &storage_listener,
-                                        &event_sender,
-                                        &peer.device_id,
-                                        &peer.device_name,
-                                        &peer_addr.to_string(),
-                                        peer.cert_pin.clone(),
-                                    );
-                                    false
+                                    pairing_listener
+                                        .remember_discovered_address(&peer.device_id, src_addr.ip())
+                                        .await;
+                                    continue;
                                 }
-                                Err(_) => false,
+                                Err(_) => continue,
                             };
 
                             let is_new = Self::update_peer_info(
@@ -336,33 +347,7 @@ impl P2PManager {
                             )
                             .await;
 
-                            // Introducer propagation via UDP broadcast discovery:
-                            // If discovered peer is marked as an introducer (introducer = 1) in SQLite
-                            // and announced introduced cluster peers, automatically propagate them
-                            if storage_listener
-                                .is_device_introducer(&peer.device_id)
-                                .unwrap_or(false)
-                                && !peer.introduced_devices.is_empty()
-                            {
-                                let report = storage_listener.propagate_introducer_devices(
-                                    &peer.device_id,
-                                    &peer.introduced_devices,
-                                    false,
-                                );
-                                if let Ok(r) = report {
-                                    if !r.added_pending.is_empty() || !r.added_trusted.is_empty() {
-                                        info!(
-                                            "Introducer {} announced {} new devices via discovery ({} pending, {} trusted)",
-                                            peer.device_id,
-                                            r.added_pending.len() + r.added_trusted.len(),
-                                            r.added_pending.len(),
-                                            r.added_trusted.len(),
-                                        );
-                                    }
-                                }
-                            }
-
-                            if is_new && is_paired {
+                            if is_new {
                                 info!(
                                     "Discovered paired peer {} ({}) at {}",
                                     peer.device_name, peer.device_id, peer_addr
@@ -382,6 +367,7 @@ impl P2PManager {
         let dev_id = self.identity.device_id.clone();
         let dev_name = self.device_name.clone();
         let cert_pin = self.tls_identity.certificate_pin();
+        let pairing_announcer = self.clone();
         tokio::spawn(async move {
             let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
             let socket = match UdpSocket::bind(bind_addr).await {
@@ -434,6 +420,9 @@ impl P2PManager {
                 if let Ok(payload) = serde_json::to_vec(&announcement) {
                     let _ = socket.send_to(&payload, target_addr).await;
                 }
+                pairing_announcer
+                    .send_pairing_requests(&socket, target_addr)
+                    .await;
 
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
@@ -509,30 +498,15 @@ impl P2PManager {
                 device_id,
                 device_name,
                 folders: _,
-                cluster_devices,
-                cert_pin,
+                cluster_devices: _,
+                cert_pin: _,
             } => {
-                if !cluster_devices.is_empty() {
-                    let _ = self.handle_cluster_announcement(&device_id, &cluster_devices, false);
-                }
                 let storage = self.sync_engine.storage();
-                let is_paired = match storage.get_device(&device_id) {
-                    Ok(Some(dev)) => !dev.is_paused,
-                    _ => false,
-                };
-
+                let is_paired = storage
+                    .get_device(&device_id)?
+                    .is_some_and(|device| device.is_trusted && !device.is_paused);
                 if !is_paired {
-                    let peer_addr_str = peer_addr
-                        .map(|a| a.to_string())
-                        .unwrap_or_else(|| "dynamic".into());
-                    Self::stage_pending_peer(
-                        storage,
-                        &self.event_sender,
-                        &device_id,
-                        &device_name,
-                        &peer_addr_str,
-                        cert_pin,
-                    );
+                    return Ok(None);
                 }
 
                 if let Some(addr) = peer_addr {
@@ -546,7 +520,7 @@ impl P2PManager {
                     )
                     .await;
 
-                    if is_new && is_paired {
+                    if is_new {
                         let _ = self.event_sender.send(CoreEvent::PeerConnected {
                             peer_id: device_id,
                             addr: addr.to_string(),
@@ -1138,15 +1112,17 @@ async fn handle_quic_connection(
                 .flatten()
                 .is_some_and(|device| !device.is_paused && device.is_trusted);
             if !is_trusted {
-                // Keep the pairing UX, but never permit a staged device to
-                // access indexes or content over this connection.
-                let _ = manager.handle_p2p_message(message, Some(remote_addr)).await;
                 let _ = send.finish();
                 continue;
             }
             authenticated_peer_id = Some(device_id.clone());
         } else if authenticated_peer_id.is_none() {
             warn!("Rejected unauthenticated P2P request from {}", remote_addr);
+            let _ = send.finish();
+            continue;
+        }
+
+        if matches!(message, P2PMessage::ClusterDevicesAnnouncement { .. }) {
             let _ = send.finish();
             continue;
         }
