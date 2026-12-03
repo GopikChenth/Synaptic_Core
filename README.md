@@ -261,6 +261,39 @@ cargo test
 
 ---
 
+## Outbound pairing
+
+Synapse can use an HTTPS relay to deliver signed pairing requests and approvals
+when LAN discovery packets cannot reach a peer. Both devices must use the same
+relay URL. Pairing remains manual. File transfers still use the engine's normal
+peer transport.
+
+To run the pairing relay on a host with HTTPS:
+
+```sh
+synapse-core pairing-relay --listen 127.0.0.1:8443
+```
+
+Configure your HTTPS reverse proxy to forward `/v1/pairing/` to that loopback
+listener. Use a single relay instance for a given URL because the mailbox lives
+in memory. Requests expire after three minutes. The host can see pairing
+metadata such as device IDs and names. The relay never receives device private
+keys, file contents, or access to the engine control API.
+
+Set the URL per engine with `--pairing-relay`, `SYNAPSE_PAIRING_RELAY`, or a
+`pairing-relay-url` text file in the engine home directory. To enable it for both
+apps by default, set `SYNAPSE_DEFAULT_PAIRING_RELAY` when compiling the Windows
+and Android engines, then bundle those binaries in the setup EXE and APK.
+An empty URL file disables a baked-in default. HTTP is accepted on loopback IPs
+for local tests.
+
+For a Windows-to-Android USB test, start `synapse-core pairing-relay --listen
+127.0.0.1:18443` on Windows and run `adb reverse tcp:18443 tcp:18443` for the
+connected phone. Set both engines to `http://127.0.0.1:18443` and restart them.
+Keep the relay running and recreate the ADB mapping if the phone disconnects.
+
+---
+
 ## CLI Reference
 
 ```text
@@ -270,6 +303,7 @@ Usage: synapse-core [OPTIONS] [COMMAND]
 
 Commands:
   run        Start the continuous synchronization daemon (default)
+  pairing-relay  Serve short-lived pairing mailboxes behind an HTTPS reverse proxy
   status     Query status of the running Synapse Core daemon
   folders    Manage synchronized folders              (list | add)
   conflicts  Inspect or resolve quarantined conflicts (list | diff | resolve)
@@ -283,6 +317,7 @@ Options:
   -p, --port <PORT>            Control plane port; 0 = pick a free port (see runtime.json) [default: 9090]
       --p2p-port <PORT>        P2P QUIC listening port [default: 9190]
       --discovery-port <PORT>  LAN UDP discovery port [default: 21027]
+      --pairing-relay <URL>   HTTPS endpoint for outbound pairing [env: SYNAPSE_PAIRING_RELAY]
       --token <TOKEN>          API authentication token [env: SYNAPSE_TOKEN]
       --device-name <NAME>     Human-readable device name [env: SYNAPSE_DEVICE_NAME]
       --log-level <FILTER>     RUST_LOG-style filter [env: SYNAPSE_LOG] [default: info]

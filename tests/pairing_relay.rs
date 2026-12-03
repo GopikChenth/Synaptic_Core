@@ -1,0 +1,156 @@
+use std::net::{SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use reqwest::{Client, StatusCode};
+use serde_json::{json, Value};
+use synapse_core::p2p::pairing::serve_pairing_relay;
+use synapse_core::{SynapseConfig, SynapseCore};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+struct Engine {
+    id: String,
+    url: String,
+    home: PathBuf,
+    task: JoinHandle<()>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+impl Engine {
+    async fn start(relay: &str, discovery_port: u16, p2p_port: u16) -> Self {
+        let home = std::env::temp_dir().join(format!("synapse-relay-{}", uuid::Uuid::new_v4()));
+        let core = SynapseCore::init(SynapseConfig {
+            home_dir: home.clone(),
+            api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            p2p_port,
+            discovery_port,
+            pairing_relay: Some(relay.to_owned()),
+            install_signal_handlers: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let shutdown = core.shutdown_handle();
+        let (ready, listening) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            core.on_ready(move |info| ready.send(info.clone()).unwrap())
+                .run()
+                .await
+                .unwrap();
+        });
+        let info = tokio::time::timeout(Duration::from_secs(10), listening)
+            .await
+            .unwrap()
+            .unwrap();
+        Self {
+            id: info.device_id,
+            url: info.api_url,
+            home,
+            task,
+            shutdown,
+        }
+    }
+
+    async fn finish(self) -> PathBuf {
+        self.shutdown.send(true).unwrap();
+        self.task.await.unwrap();
+        self.home
+    }
+}
+
+async fn list(client: &Client, engine: &Engine, path: &str) -> Vec<Value> {
+    client
+        .get(format!("{}{path}", engine.url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn wait_for_peer(client: &Client, engine: &Engine, path: &str, peer: &Engine) -> Value {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            if let Some(item) = list(client, engine, path)
+                .await
+                .into_iter()
+                .find(|item| item["device_id"] == peer.id)
+            {
+                break item;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("peer did not arrive via the relay")
+}
+
+#[test]
+fn relay_delivers_request_and_approval_with_discovery_ports_isolated() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let homes = runtime.block_on(test_relay_pairing());
+    drop(runtime);
+    for home in homes {
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+async fn test_relay_pairing() -> [PathBuf; 2] {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let relay = tokio::spawn(serve_pairing_relay(addr));
+    let relay_url = format!("http://{addr}");
+    let sockets: [_; 4] = std::array::from_fn(|_| UdpSocket::bind("0.0.0.0:0").unwrap());
+    let [disc_a, quic_a, disc_b, quic_b] =
+        sockets.map(|socket| socket.local_addr().unwrap().port());
+    let a = Engine::start(&relay_url, disc_a, quic_a).await;
+    let b = Engine::start(&relay_url, disc_b, quic_b).await;
+    let client = Client::new();
+    let request = "/api/v1/cluster/pairing/requests";
+    let pending = "/api/v1/cluster/pending/devices";
+    let devices = "/api/v1/devices";
+    assert!(list(&client, &a, pending).await.is_empty());
+    assert!(list(&client, &b, pending).await.is_empty());
+
+    let submitted = client
+        .post(format!("{}{request}", a.url))
+        .json(&json!({"device_id": b.id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submitted.status(), StatusCode::ACCEPTED);
+    let incoming = wait_for_peer(&client, &b, pending, &a).await;
+    assert_eq!(
+        incoming["address"], "",
+        "request must arrive without a LAN source"
+    );
+    assert!(list(&client, &a, devices).await.is_empty());
+    assert!(list(&client, &b, devices).await.is_empty());
+    let unauthorized = client.post(format!("{relay_url}/v1/pairing/inbox"))
+        .json(&json!({"device_id": b.id, "at": chrono::Utc::now().timestamp(), "signature": "0".repeat(128)}))
+        .send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let accepted = client
+        .post(format!("{}{pending}/{}/accept", b.url, a.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let sender = wait_for_peer(&client, &b, devices, &a).await;
+    let recipient = wait_for_peer(&client, &a, devices, &b).await;
+    assert_eq!(sender["is_trusted"], true);
+    assert_eq!(recipient["is_trusted"], true);
+    assert_eq!(sender["online"], false);
+    assert_eq!(recipient["online"], false);
+    assert_eq!(sender["addresses"], json!([]));
+    assert_eq!(recipient["addresses"], json!([]));
+    assert!(list(&client, &b, pending).await.is_empty());
+    let homes = [a.finish().await, b.finish().await];
+    relay.abort();
+    homes
+}

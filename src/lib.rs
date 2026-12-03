@@ -110,6 +110,8 @@ pub struct SynapseConfig {
     pub api_addr: SocketAddr,
     pub p2p_port: u16,
     pub discovery_port: u16,
+    /// HTTPS mailbox used for signed pairing messages.
+    pub pairing_relay: Option<String>,
     pub auth_token: Option<String>,
     pub device_name: String,
     /// Install SIGINT/SIGTERM handlers. Set to `false` when embedding the engine as a
@@ -130,6 +132,7 @@ impl Default for SynapseConfig {
             api_addr: SocketAddr::from(([127, 0, 0, 1], 9090)),
             p2p_port: crate::p2p::DEFAULT_P2P_PORT,
             discovery_port: crate::p2p::DEFAULT_DISCOVERY_PORT,
+            pairing_relay: None,
             auth_token: None,
             device_name: default_device_name(),
             install_signal_handlers: true,
@@ -499,6 +502,12 @@ impl SynapseCore {
         });
 
         let mut background = Vec::new();
+        if let Some(endpoint) = &self.config.pairing_relay {
+            match self.p2p_manager.start_pairing_relay(endpoint) {
+                Ok(task) => background.push(task),
+                Err(error) => warn!(%error, "Pairing relay could not start"),
+            }
+        }
         if self.config.install_signal_handlers {
             let tx = self.shutdown_tx.clone();
             background.push(tokio::spawn(async move {

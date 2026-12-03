@@ -313,7 +313,7 @@ impl P2PManager {
                         serde_json::from_slice::<pairing::SignedMessage>(&buf[..len])
                     {
                         if let Err(error) = pairing_listener
-                            .handle_pairing_message(packet, src_addr.ip())
+                            .handle_pairing_message(packet, Some(src_addr.ip()))
                             .await
                         {
                             warn!("Could not apply pairing message: {error}");

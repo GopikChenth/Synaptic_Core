@@ -64,6 +64,10 @@ struct Cli {
     #[arg(long, default_value_t = synapse_core::p2p::DEFAULT_DISCOVERY_PORT)]
     discovery_port: u16,
 
+    /// HTTPS endpoint for outbound device pairing
+    #[arg(long, env = "SYNAPSE_PAIRING_RELAY")]
+    pairing_relay: Option<String>,
+
     /// Security authentication token for API access
     #[arg(long, env = "SYNAPSE_TOKEN")]
     token: Option<String>,
@@ -108,6 +112,11 @@ struct Cli {
 enum Commands {
     /// Start the continuous synchronization daemon (default)
     Run,
+    /// Serve short-lived pairing mailboxes behind an HTTPS reverse proxy
+    PairingRelay {
+        #[arg(long, default_value = "127.0.0.1:8443")]
+        listen: SocketAddr,
+    },
     /// Query status of the running Synapse Core daemon
     Status {
         #[arg(short, long, default_value = "http://127.0.0.1:9090")]
@@ -310,6 +319,10 @@ fn exit_code_for(e: &(dyn std::error::Error + 'static)) -> u8 {
 }
 
 async fn real_main(cli: Cli) -> Result<Outcome, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(Commands::PairingRelay { listen }) = &cli.command {
+        synapse_core::p2p::pairing::serve_pairing_relay(*listen).await?;
+        return Ok(Outcome::Done);
+    }
     let mut config = SynapseConfig::default();
 
     if let Some(h) = cli.home {
@@ -322,6 +335,20 @@ async fn real_main(cli: Cli) -> Result<Outcome, Box<dyn std::error::Error + Send
     config.api_addr = SocketAddr::new(ip, cli.port);
     config.p2p_port = cli.p2p_port;
     config.discovery_port = cli.discovery_port;
+    config.pairing_relay = cli
+        .pairing_relay
+        .or_else(
+            || match std::fs::read_to_string(config.home_dir.join("pairing-relay-url")) {
+                Ok(value) => Some(value.trim().to_owned()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    tracing::warn!(%error, "Pairing relay URL file could not be read");
+                    None
+                }
+            },
+        )
+        .or_else(|| option_env!("SYNAPSE_DEFAULT_PAIRING_RELAY").map(str::to_owned))
+        .filter(|url| !url.trim().is_empty());
     config.exit_with_parent = cli.exit_with_parent;
     config.exit_on_stdin_close = cli.exit_on_stdin_close;
     if let Some(tok) = cli.token {
@@ -345,6 +372,7 @@ async fn real_main(cli: Cli) -> Result<Outcome, Box<dyn std::error::Error + Send
     }
 
     match cli.command {
+        Some(Commands::PairingRelay { .. }) => unreachable!(),
         Some(Commands::Status { api }) => {
             println!("Querying Synapse Core status at {}", api);
             let url = format!("{}/api/v1/system/status", api);

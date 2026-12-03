@@ -1,7 +1,10 @@
-//! Explicit, signed pairing requests sent on the LAN discovery socket.
+//! Explicit, signed pairing requests sent on the LAN or through the pairing relay.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+
+mod relay;
+pub use relay::serve_pairing_relay;
 
 use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -32,7 +35,7 @@ pub struct PairingRequest {
     pub shared_folders: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum MessageKind {
     Invite,
     Accept,
@@ -59,7 +62,7 @@ impl Message {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct SignedMessage {
     pairing: Message,
     signature: String,
@@ -112,7 +115,7 @@ enum Decision {
 #[derive(Clone)]
 struct Incoming {
     message: Message,
-    source: IpAddr,
+    source: Option<IpAddr>,
     received_at: i64,
     decision: Decision,
 }
@@ -122,7 +125,9 @@ impl Incoming {
         PendingDeviceRecord {
             device_id: self.message.sender.clone(),
             name: self.message.name.clone(),
-            address: SocketAddr::new(self.source, self.message.p2p_port).to_string(),
+            address: self.source.map_or_else(String::new, |ip| {
+                SocketAddr::new(ip, self.message.p2p_port).to_string()
+            }),
             received_at: self.received_at,
             cert_pin: Some(self.message.cert_pin.clone()),
         }
@@ -188,13 +193,12 @@ impl P2PManager {
         }
     }
 
-    fn sign_pairing_message(&self, message: Message) -> Vec<u8> {
+    fn sign_pairing_message(&self, message: Message) -> SignedMessage {
         let signature = self.identity.signing_key.sign(&message.signing_bytes());
-        serde_json::to_vec(&SignedMessage {
+        SignedMessage {
             pairing: message,
             signature: hex::encode(signature.to_bytes()),
-        })
-        .expect("pairing fields are serializable")
+        }
     }
 
     pub async fn request_pairing(&self, mut request: PairingRequest) -> Result<(), BoxError> {
@@ -256,7 +260,10 @@ impl P2PManager {
             let cached = discovered
                 .get(&request.message.recipient)
                 .map(|(ip, _)| SocketAddr::new(*ip, broadcast.port()));
-            let datagram = self.sign_pairing_message(request.message);
+            let Ok(datagram) = serde_json::to_vec(&self.sign_pairing_message(request.message))
+            else {
+                continue;
+            };
             let _ = socket.send_to(&datagram, broadcast).await;
             if let Some(address) = direct.or(cached) {
                 let _ = socket.send_to(&datagram, address).await;
@@ -317,7 +324,11 @@ impl P2PManager {
                 self.sync_engine.storage().add_device(&DeviceRecord {
                     device_id: device.device_id.clone(),
                     name: device.name.clone(),
-                    addresses: vec![device.address],
+                    addresses: request
+                        .source
+                        .into_iter()
+                        .map(|_| device.address.clone())
+                        .collect(),
                     is_paused: false,
                     is_trusted: true,
                     introducer: false,
@@ -332,9 +343,10 @@ impl P2PManager {
             }
             request.clone()
         };
-        self.reply_to_invite(&request.message, request.source).await;
-        self.record_paired_contact(&request.message, request.source)
-            .await;
+        if let Some(source) = request.source {
+            self.reply_to_invite(&request.message, source).await;
+            self.record_paired_contact(&request.message, source).await;
+        }
         Ok(true)
     }
 
@@ -367,14 +379,21 @@ impl P2PManager {
         }
     }
 
-    async fn reply_to_invite(&self, invitation: &Message, source: IpAddr) {
-        let reply = self.pairing_message(
+    fn pairing_reply(&self, invitation: &Message) -> Message {
+        self.pairing_message(
             MessageKind::Accept,
             invitation.sender.clone(),
             invitation.nonce,
             invitation.expires,
-        );
-        let datagram = self.sign_pairing_message(reply);
+        )
+    }
+
+    async fn reply_to_invite(&self, invitation: &Message, source: IpAddr) {
+        let Ok(datagram) =
+            serde_json::to_vec(&self.sign_pairing_message(self.pairing_reply(invitation)))
+        else {
+            return;
+        };
         if let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await {
             let _ = socket
                 .send_to(
@@ -388,7 +407,7 @@ impl P2PManager {
     pub(super) async fn handle_pairing_message(
         &self,
         packet: SignedMessage,
-        source: IpAddr,
+        source: Option<IpAddr>,
     ) -> Result<(), BoxError> {
         let now = chrono::Utc::now();
         if !packet.is_valid_for(&self.identity.device_id, now.timestamp()) {
@@ -417,9 +436,11 @@ impl P2PManager {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let confirmed = SocketAddr::new(source, message.p2p_port).to_string();
-            if !addresses.contains(&confirmed) {
-                addresses.insert(0, confirmed);
+            if let Some(source) = source {
+                let confirmed = SocketAddr::new(source, message.p2p_port).to_string();
+                if !addresses.contains(&confirmed) {
+                    addresses.insert(0, confirmed);
+                }
             }
             let device = DeviceRecord {
                 device_id: id.clone(),
@@ -442,22 +463,38 @@ impl P2PManager {
                 name: device.name,
             });
             drop(state);
-            self.record_paired_contact(&message, source).await;
+            if let Some(source) = source {
+                self.record_paired_contact(&message, source).await;
+            }
         } else {
-            if let Some(old) = state.incoming.get(&id) {
+            if let Some(old) = state.incoming.get_mut(&id) {
                 if old.message.nonce == message.nonce {
-                    let resend = old.decision == Decision::Accepted;
-                    drop(state);
-                    if resend {
-                        self.reply_to_invite(&message, source).await
+                    old.source = source.or(old.source);
+                    if let (Decision::Accepted, Some(source)) = (old.decision, source) {
+                        drop(state);
+                        self.reply_to_invite(&message, source).await;
                     }
                     return Ok(());
                 }
             }
             if let Some(device) = storage.get_device(&id)? {
-                drop(state);
                 if device.is_trusted && device.cert_name.as_deref() == Some(&message.cert_pin) {
-                    self.reply_to_invite(&message, source).await;
+                    if source.is_none()
+                        && (state.incoming.len() < MAX_INCOMING || state.incoming.contains_key(&id))
+                    {
+                        state.incoming.insert(
+                            id,
+                            Incoming {
+                                message,
+                                source,
+                                received_at: now.timestamp_millis(),
+                                decision: Decision::Accepted,
+                            },
+                        );
+                    } else if let Some(source) = source {
+                        drop(state);
+                        self.reply_to_invite(&message, source).await;
+                    }
                 }
                 return Ok(());
             }
