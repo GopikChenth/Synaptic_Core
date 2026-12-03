@@ -454,6 +454,14 @@ impl StorageEngine {
                 FOREIGN KEY (folder_id) REFERENCES folders(folder_id) ON DELETE CASCADE
             );
 
+            -- Tracks approvals made in response to another device's invitation.
+            CREATE TABLE IF NOT EXISTS incoming_folder_shares (
+                folder_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                PRIMARY KEY (folder_id, device_id),
+                FOREIGN KEY (folder_id, device_id) REFERENCES folder_devices(folder_id, device_id) ON DELETE CASCADE
+            );
+
             -- Pending incoming folder invitations
             CREATE TABLE IF NOT EXISTS pending_folders (
                 folder_id TEXT NOT NULL,
@@ -573,8 +581,17 @@ impl StorageEngine {
     // =========================================================================
 
     pub fn add_folder(&self, folder: &FolderRecord) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        self.save_folder(folder, None)
+    }
+
+    pub(crate) fn save_folder(
+        &self,
+        folder: &FolderRecord,
+        shares: Option<&[String]>,
+    ) -> SqlResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO folders (
                 folder_id, local_path, conflict_policy, is_paused,
                 sync_mode, pull_order, versioning_type, versioning_keep_days, marker_name
@@ -600,7 +617,27 @@ impl StorageEngine {
                 folder.marker_name,
             ],
         )?;
-        Ok(())
+        if let Some(shares) = shares {
+            let previous = {
+                let mut stmt = tx.prepare("SELECT device_id FROM folder_devices WHERE folder_id = ?1")?;
+                let rows = stmt.query_map([&folder.folder_id], |row| row.get::<_, String>(0))?;
+                rows.collect::<SqlResult<Vec<_>>>()?
+            };
+            for removed in previous.iter().filter(|id| !shares.contains(id)) {
+                tx.execute(
+                    "DELETE FROM folder_devices WHERE folder_id = ?1 AND device_id = ?2",
+                    params![folder.folder_id, removed],
+                )?;
+            }
+            for device in shares {
+                tx.execute(
+                    "INSERT OR IGNORE INTO folder_devices (folder_id, device_id)
+                     SELECT ?1, device_id FROM devices WHERE device_id = ?2 AND is_trusted = 1",
+                    params![folder.folder_id, device],
+                )?;
+            }
+        }
+        tx.commit()
     }
 
     pub fn list_folders(&self) -> SqlResult<Vec<FolderRecord>> {
@@ -672,12 +709,28 @@ impl StorageEngine {
     }
 
     pub fn delete_folder(&self, folder_id: &str) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM folders WHERE folder_id = ?1",
-            params![folder_id],
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO rejected_folders (folder_id, device_id, folder_label, rejected_at)
+             SELECT folder_id, device_id, folder_id, ?2 FROM incoming_folder_shares WHERE folder_id = ?1",
+            params![folder_id, chrono::Utc::now().timestamp_millis()],
         )?;
-        Ok(())
+        tx.execute("DELETE FROM folders WHERE folder_id = ?1", params![folder_id])?;
+        tx.commit()
+    }
+
+    pub(crate) fn list_outgoing_folder_shares(&self) -> SqlResult<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT share.folder_id, share.device_id FROM folder_devices share
+             WHERE NOT EXISTS (
+                SELECT 1 FROM incoming_folder_shares incoming
+                WHERE incoming.folder_id = share.folder_id AND incoming.device_id = share.device_id
+             )",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
     }
 
     // =========================================================================
@@ -1308,6 +1361,38 @@ impl StorageEngine {
         Ok(true)
     }
 
+    pub(crate) fn replace_pending_folder_offers(
+        &self,
+        device_id: &str,
+        ids: &[String],
+    ) -> SqlResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let pending = {
+            let mut stmt =
+                tx.prepare("SELECT folder_id FROM pending_folders WHERE device_id = ?1")?;
+            let rows = stmt.query_map([device_id], |row| row.get::<_, String>(0))?;
+            rows.collect::<SqlResult<Vec<_>>>()?
+        };
+        for id in pending.iter().filter(|id| !ids.contains(id)) {
+            tx.execute(
+                "DELETE FROM pending_folders WHERE folder_id = ?1 AND device_id = ?2",
+                params![id, device_id],
+            )?;
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        for id in ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_folders (folder_id, device_id, folder_label, offered_at)
+                 SELECT ?1, ?2, ?1, ?3
+                 WHERE NOT EXISTS (SELECT 1 FROM rejected_folders WHERE folder_id = ?1 AND device_id = ?2)
+                 AND NOT EXISTS (SELECT 1 FROM folder_devices WHERE folder_id = ?1 AND device_id = ?2)",
+                params![id, device_id, now],
+            )?;
+        }
+        tx.commit()
+    }
+
     pub fn list_pending_folders(&self) -> SqlResult<Vec<PendingFolderRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1335,23 +1420,38 @@ impl StorageEngine {
         device_id: &str,
         local_path: &str,
     ) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let consumed = tx.execute(
+            "DELETE FROM pending_folders WHERE folder_id = ?1 AND device_id = ?2",
+            params![folder_id, device_id],
+        )?;
+        if consumed == 0 {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM folder_devices WHERE folder_id = ?1 AND device_id = ?2)",
+                params![folder_id, device_id], |row| row.get(0),
+            )?;
+            if exists {
+                return Ok(());
+            }
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         // Create folder locally if not exists
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO folders (folder_id, local_path, conflict_policy, is_paused)
              VALUES (?1, ?2, 'THREE_WAY_AUTO', 0)",
             params![folder_id, local_path],
         )?;
         // Add to sharing matrix
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO folder_devices (folder_id, device_id) VALUES (?1, ?2)",
             params![folder_id, device_id],
         )?;
-        conn.execute(
-            "DELETE FROM pending_folders WHERE folder_id = ?1 AND device_id = ?2",
+        tx.execute(
+            "INSERT OR IGNORE INTO incoming_folder_shares (folder_id, device_id) VALUES (?1, ?2)",
             params![folder_id, device_id],
         )?;
-        Ok(())
+        tx.commit()
     }
 
     /// Rejects an offer and remembers the rejection.

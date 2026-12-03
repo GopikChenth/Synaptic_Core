@@ -248,7 +248,9 @@ impl SyncEngine {
             if let Ok(existing_files) = self.storage.list_files_in_folder(folder_id) {
                 for file in existing_files {
                     if !file.is_deleted && !seen_paths.contains(&file.relative_path) {
-                        let _ = self.mark_local_deleted(folder_id, &file.relative_path);
+                        if let Ok(path) = safe_join(&base_path, &file.relative_path) {
+                            let _ = self.record_missing_file(folder_id, &file.relative_path, &path);
+                        }
                     }
                 }
             }
@@ -345,15 +347,40 @@ impl SyncEngine {
                     }
                 }
             }
-            if let Some(file) = self.storage.get_file(folder_id, &rel_clean)? {
-                let _ = self.event_sender.send(CoreEvent::FileChanged {
-                    folder_id: folder_id.to_string(),
-                    relative_path: rel_clean,
-                    revision: file.current_revision,
-                });
-            }
+            self.publish_file_removal(folder_id, &rel_clean)?;
         }
         Ok(changed)
+    }
+
+    fn record_missing_file(
+        &self,
+        folder_id: &str,
+        relative_path: &str,
+        path: &Path,
+    ) -> Result<(), crate::BoxError> {
+        let relative_path = sanitize_relative_path(relative_path);
+        if !relative_path.is_empty()
+            && !path.try_exists()?
+            && self.storage.mark_file_deleted(folder_id, &relative_path)?
+        {
+            self.publish_file_removal(folder_id, &relative_path)?;
+        }
+        Ok(())
+    }
+
+    fn publish_file_removal(
+        &self,
+        folder_id: &str,
+        relative_path: &str,
+    ) -> Result<(), crate::BoxError> {
+        if let Some(file) = self.storage.get_file(folder_id, relative_path)? {
+            let _ = self.event_sender.send(CoreEvent::FileChanged {
+                folder_id: folder_id.to_string(),
+                relative_path: relative_path.to_owned(),
+                revision: file.current_revision,
+            });
+        }
+        Ok(())
     }
 
     /// Handles an incoming remote file revision during sync.
@@ -559,7 +586,11 @@ impl SyncEngine {
                     EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
                         if event.paths.len() == 2 {
                             if let Ok(old_rel) = event.paths[0].strip_prefix(&root_path) {
-                                let _ = engine.mark_local_deleted(&fid, &old_rel.to_string_lossy());
+                                let _ = engine.record_missing_file(
+                                    &fid,
+                                    &old_rel.to_string_lossy(),
+                                    &event.paths[0],
+                                );
                             }
                             if let Ok(new_rel) = event.paths[1].strip_prefix(&root_path) {
                                 if event.paths[1].is_file() {
@@ -587,7 +618,11 @@ impl SyncEngine {
                                         }
                                     }
                                 } else if let Ok(rel) = path.strip_prefix(&root_path) {
-                                    let _ = engine.mark_local_deleted(&fid, &rel.to_string_lossy());
+                                    let _ = engine.record_missing_file(
+                                        &fid,
+                                        &rel.to_string_lossy(),
+                                        &path,
+                                    );
                                 }
                             }
                         }
@@ -614,7 +649,8 @@ impl SyncEngine {
                     EventKind::Remove(_) => {
                         for path in event.paths {
                             if let Ok(rel) = path.strip_prefix(&root_path) {
-                                let _ = engine.mark_local_deleted(&fid, &rel.to_string_lossy());
+                                let _ =
+                                    engine.record_missing_file(&fid, &rel.to_string_lossy(), &path);
                             }
                         }
                     }

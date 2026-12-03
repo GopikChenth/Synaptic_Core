@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::{
@@ -52,6 +52,7 @@ pub struct AppState {
     pub peer_count: Arc<std::sync::atomic::AtomicUsize>,
     pub shutdown_tx: Option<watch::Sender<bool>>,
     pub pairing: Option<Arc<P2PManager>>,
+    pub watchers: Arc<Mutex<HashMap<String, notify::RecommendedWatcher>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -129,6 +130,8 @@ pub struct RegisterFolderRequest {
     pub versioning_type: Option<String>,
     pub versioning_keep_days: Option<i64>,
     pub marker_name: Option<String>,
+    pub is_paused: Option<bool>,
+    pub shared_devices: Option<Vec<String>>,
 }
 
 fn default_policy() -> String {
@@ -187,6 +190,7 @@ impl ApiServer {
                 peer_count,
                 shutdown_tx: None,
                 pairing: None,
+                watchers: Arc::default(),
             },
             bind_addr,
         }
@@ -257,6 +261,7 @@ impl ApiServer {
                 get(list_folders).post(register_folder),
             )
             .route("/api/v1/folders/:id", delete(delete_folder))
+            .route("/rest/config/folders/:id", delete(delete_folder))
             .route("/api/v1/folders/:id/pause", post(pause_folder))
             .route("/api/v1/folders/:id/resume", post(resume_folder))
             .route("/api/v1/folders/:id/rescan", post(rescan_folder))
@@ -382,6 +387,7 @@ impl ApiServer {
         let listener = tokio::net::TcpListener::bind(&self.bind_addr).await?;
         let local_addr = listener.local_addr()?;
         Ok(BoundApiServer {
+            state: self.state.clone(),
             router: Self::create_router(self.state),
             listener,
             local_addr,
@@ -391,12 +397,17 @@ impl ApiServer {
 
 /// An API server whose socket is already bound and ready to accept connections.
 pub struct BoundApiServer {
+    state: AppState,
     router: Router,
     listener: tokio::net::TcpListener,
     local_addr: SocketAddr,
 }
 
 impl BoundApiServer {
+    pub(crate) fn watch_folder(&self, folder: &FolderRecord) {
+        watch_folder(&self.state, folder);
+    }
+
     /// The address actually bound (resolves port `0` to the OS-assigned port).
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -763,7 +774,20 @@ async fn register_folder(
     ) {
         return (StatusCode::BAD_REQUEST, Json(invalid)).into_response();
     }
-    let mut folder = FolderRecord::new(payload.folder_id.clone(), payload.local_path.clone());
+    let storage = state.sync_engine.storage();
+    let previous = match storage.get_folder(&payload.folder_id) {
+        Ok(previous) => previous,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        }
+    };
+    let mut folder = previous.clone().unwrap_or_else(|| {
+        FolderRecord::new(payload.folder_id.clone(), payload.local_path.clone())
+    });
+    folder.local_path = payload.local_path.clone();
+    if let Some(paused) = payload.is_paused {
+        folder.is_paused = paused;
+    }
     folder.conflict_policy = payload.conflict_policy;
     if let Some(sm) = payload.sync_mode {
         folder.sync_mode = sm;
@@ -781,7 +805,7 @@ async fn register_folder(
         folder.marker_name = mn;
     }
 
-    if let Err(e) = state.sync_engine.storage().add_folder(&folder) {
+    if let Err(e) = storage.save_folder(&folder, payload.shared_devices.as_deref()) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
 
@@ -789,7 +813,11 @@ async fn register_folder(
         std::path::Path::new(&payload.local_path),
         &folder.marker_name,
     );
+    if folder.is_paused || previous.is_some_and(|former| former.local_path != folder.local_path) {
+        state.watchers.lock().unwrap().remove(&folder.folder_id);
+    }
     state.sync_engine.track_folder(&payload.folder_id);
+    watch_folder(&state, &folder);
 
     // Trigger initial index scan
     let engine = state.sync_engine.clone();
@@ -801,12 +829,24 @@ async fn register_folder(
     (StatusCode::CREATED, Json(folder)).into_response()
 }
 
+fn watch_folder(state: &AppState, folder: &FolderRecord) {
+    if !folder.is_paused {
+        let mut watchers = state.watchers.lock().unwrap();
+        watchers.entry(folder.folder_id.clone()).or_insert_with(|| {
+            state
+                .sync_engine
+                .spawn_watcher(folder.folder_id.clone(), folder.local_path.clone())
+        });
+    }
+}
+
 async fn delete_folder(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     match state.sync_engine.storage().delete_folder(&id) {
         Ok(_) => {
+            state.watchers.lock().unwrap().remove(&id);
             state.sync_engine.forget_folder_state(&id);
             StatusCode::NO_CONTENT.into_response()
         }
@@ -820,6 +860,7 @@ async fn pause_folder(
 ) -> impl IntoResponse {
     match state.sync_engine.storage().set_folder_paused(&id, true) {
         Ok(_) => {
+            state.watchers.lock().unwrap().remove(&id);
             state.sync_engine.refresh_folder_state(&id);
             StatusCode::OK.into_response()
         }
@@ -833,6 +874,9 @@ async fn resume_folder(
 ) -> impl IntoResponse {
     match state.sync_engine.storage().set_folder_paused(&id, false) {
         Ok(_) => {
+            if let Ok(Some(folder)) = state.sync_engine.storage().get_folder(&id) {
+                watch_folder(&state, &folder);
+            }
             state.sync_engine.refresh_folder_state(&id);
             StatusCode::OK.into_response()
         }
@@ -1400,28 +1444,40 @@ async fn accept_pending_folder(
         )
             .into_response();
     }
-    match state.sync_engine.storage().accept_pending_folder(
-        &id,
-        &payload.device_id,
-        &payload.local_path,
-    ) {
+    let storage = state.sync_engine.storage();
+    let folder = match storage.get_folder(&id) {
+        Ok(Some(folder)) => folder,
+        Ok(None) => FolderRecord::new(id.clone(), payload.local_path.clone()),
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        }
+    };
+    let root = std::path::Path::new(&folder.local_path);
+    if !root.is_absolute() {
+        return (StatusCode::BAD_REQUEST, "Choose an absolute folder path").into_response();
+    }
+    if let Err(error) = std::fs::create_dir_all(root)
+        .and_then(|_| crate::engine::fs_utils::ensure_folder_marker(root, &folder.marker_name))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Cannot use this folder: {error}"),
+        )
+            .into_response();
+    }
+    match storage.accept_pending_folder(&id, &payload.device_id, &folder.local_path) {
         Ok(_) => {
-            // Same setup as registering a folder: without the mount-safety marker the
-            // first scan would refuse and the accepted folder would sit in `error`.
-            let marker = state
-                .sync_engine
-                .storage()
-                .get_folder(&id)
-                .ok()
-                .flatten()
-                .map(|f| (f.local_path, f.marker_name));
-            if let Some((path, marker_name)) = marker {
-                let root = std::path::Path::new(&path);
-                let _ = std::fs::create_dir_all(root);
-                let _ = crate::engine::fs_utils::ensure_folder_marker(root, &marker_name);
-            }
             state.sync_engine.track_folder(&id);
-            execute_folder_rescan(&state, &id);
+            watch_folder(&state, &folder);
+            let engine = state.sync_engine.clone();
+            let pairing = state.pairing.clone();
+            tokio::spawn(async move {
+                let folder_id = id.clone();
+                let _ = tokio::task::spawn_blocking(move || engine.index_folder(&folder_id)).await;
+                if let Some(pairing) = pairing {
+                    pairing.sync_accepted_folder(&payload.device_id, &id).await;
+                }
+            });
             StatusCode::OK.into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),

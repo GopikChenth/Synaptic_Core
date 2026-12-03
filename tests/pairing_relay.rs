@@ -163,27 +163,46 @@ async fn test_relay_pairing() -> [PathBuf; 2] {
 
     let a_folder = a.home.join("share");
     let b_folder = b.home.join("share");
-    for (engine, peer, path) in [(&a, &b, &a_folder), (&b, &a, &b_folder)] {
-        std::fs::create_dir(&path).unwrap();
-        client
-            .post(format!("{}/api/v1/folders", engine.url))
-            .json(&json!({"folder_id": "relay-test", "local_path": path}))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-        client
-            .post(format!(
-                "{}/api/v1/folders/relay-test/devices/{}",
-                engine.url, peer.id
-            ))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-    }
+    std::fs::create_dir(&a_folder).unwrap();
+    let shared_file = a_folder.join("before-accept.txt");
+    std::fs::write(&shared_file, b"already on the sender").unwrap();
+    client
+        .post(format!("{}/api/v1/folders", a.url))
+        .json(&json!({"folder_id": "relay-test", "local_path": a_folder, "shared_devices": [b.id]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let folder_pending = "/api/v1/cluster/pending/folders";
+    let offer = wait_for_peer(&client, &b, folder_pending, &a).await;
+    assert_eq!(offer["folder_id"], "relay-test");
+    assert_eq!(offer["folder_label"], "relay-test");
+    assert!(list(&client, &b, "/api/v1/folders").await.is_empty());
+    assert!(!b_folder.exists());
+    client
+        .post(format!("{}{folder_pending}/relay-test/accept", b.url))
+        .json(&json!({"device_id": a.id, "local_path": b_folder}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(list(&client, &b, folder_pending).await.is_empty());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if std::fs::read(b_folder.join("before-accept.txt"))
+                .is_ok_and(|bytes| bytes == b"already on the sender")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("initial folder content did not arrive after approval");
+
     for (origin, from, to, file, bytes) in [
         (
             &a,
@@ -219,6 +238,19 @@ async fn test_relay_pairing() -> [PathBuf; 2] {
         .await
         .expect("file did not sync over the local relay");
     }
+
+    let removed = client
+        .delete(format!("{}/rest/config/folders/relay-test", a.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    assert!(list(&client, &a, "/api/v1/folders").await.is_empty());
+    assert_eq!(
+        std::fs::read(shared_file).unwrap(),
+        b"already on the sender"
+    );
+    assert!(b_folder.join("before-accept.txt").is_file());
 
     let homes = [a.finish().await, b.finish().await];
     relay.abort();

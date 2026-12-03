@@ -68,6 +68,7 @@ impl TestHarness {
             peer_count: Arc::new(AtomicUsize::new(0)),
             shutdown_tx: None,
             pairing: None,
+            watchers: Arc::default(),
         };
 
         Self {
@@ -844,6 +845,8 @@ async fn test_folder_lifecycle_controls_status_and_ignores() {
         versioning_type: Some("SIMPLE".into()),
         versioning_keep_days: Some(30),
         marker_name: Some(".stfolder".into()),
+        is_paused: None,
+        shared_devices: None,
     };
     let req_reg_v1 = Request::builder()
         .uri("/api/v1/folders")
@@ -865,6 +868,8 @@ async fn test_folder_lifecycle_controls_status_and_ignores() {
         versioning_type: None,
         versioning_keep_days: None,
         marker_name: None,
+        is_paused: None,
+        shared_devices: None,
     };
     let req_reg_rest = Request::builder()
         .uri("/rest/system/folders")

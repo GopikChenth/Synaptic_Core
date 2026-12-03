@@ -474,7 +474,6 @@ impl SynapseCore {
         self.p2p_manager.start_discovery(self.config.discovery_port);
         self.p2p_manager.start_presence_monitor();
 
-        let mut watchers = Vec::new();
         match self.storage.list_folders() {
             Ok(folders) => {
                 for f in &folders {
@@ -488,7 +487,7 @@ impl SynapseCore {
                             warn!("Initial index of folder '{}' failed: {}", fid, e);
                         }
                     });
-                    watchers.push(self.sync_engine.spawn_watcher(f.folder_id, f.local_path));
+                    api.watch_folder(&f);
                 }
             }
             Err(e) => error!("Unable to load folder list: {}", e),
@@ -501,7 +500,7 @@ impl SynapseCore {
             }
         });
 
-        let mut background = Vec::new();
+        let mut background = vec![self.p2p_manager.start_folder_offers()];
         if let Some(endpoint) = &self.config.pairing_relay {
             match self.p2p_manager.start_pairing_relay(endpoint) {
                 Ok(task) => background.push(task),
@@ -570,7 +569,6 @@ impl SynapseCore {
             task.abort();
         }
         p2p_handle.abort();
-        drop(watchers);
         let _ = std::fs::remove_file(&runtime_path);
         info!("Synapse Core engine stopped.");
         drop(self.lock);

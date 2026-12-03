@@ -7,6 +7,7 @@
 //! - Content-addressed block exchange and file revision replication
 
 pub mod crypto;
+mod folder_offers;
 pub mod identity;
 mod local_relay;
 pub mod nat;
@@ -63,6 +64,10 @@ pub enum P2PMessage {
         signature: String,
     },
     RelayHelloAck,
+    FolderShares {
+        folder_ids: Vec<String>,
+    },
+    FolderSharesAck,
     IndexRequest {
         folder_id: String,
     },
@@ -556,7 +561,10 @@ impl P2PManager {
                 }
                 Ok(None)
             }
-            P2PMessage::RelayHello { .. } | P2PMessage::RelayHelloAck => Ok(None),
+            P2PMessage::RelayHello { .. }
+            | P2PMessage::RelayHelloAck
+            | P2PMessage::FolderShares { .. }
+            | P2PMessage::FolderSharesAck => Ok(None),
             P2PMessage::ChunkRequest { chunk_hash } => {
                 if let Some(data) = self.sync_engine.storage().get_chunk(&chunk_hash)? {
                     Ok(Some(P2PMessage::ChunkResponse { chunk_hash, data }))
@@ -748,6 +756,16 @@ impl P2PManager {
         device_id: &str,
         address: SocketAddr,
     ) -> Result<(Endpoint, quinn::Connection), Box<dyn std::error::Error + Send + Sync>> {
+        self.connect_peer(device_id, address, local_relay::is_relayed(address))
+            .await
+    }
+
+    async fn connect_peer(
+        &self,
+        device_id: &str,
+        address: SocketAddr,
+        signed: bool,
+    ) -> Result<(Endpoint, quinn::Connection), crate::BoxError> {
         let client_config = self.client_config_for_device(device_id)?;
         let endpoint = if local_relay::is_relayed(address) {
             if local_relay::address_for(device_id) != Some(address) {
@@ -764,7 +782,7 @@ impl P2PManager {
         let connection = endpoint
             .connect_with(client_config, address, "synapse.p2p")?
             .await?;
-        if local_relay::is_relayed(address) {
+        if signed {
             let signature = self
                 .identity
                 .signing_key
@@ -1159,7 +1177,7 @@ impl P2PManager {
         drop(relayed);
 
         for (peer_id, (direct, relay)) in targets {
-            if peer_id == self.identity.device_id {
+            if peer_id == self.identity.device_id || !shared.contains(&peer_id) {
                 continue;
             }
             let notice = notice.clone();
@@ -1248,6 +1266,7 @@ async fn handle_quic_connection(
     let remote_addr = conn.remote_address();
     let relayed = local_relay::is_relayed(remote_addr);
     let mut authenticated_peer_id: Option<String> = None;
+    let mut verified_identity = false;
     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
         let buf = match recv.read_to_end(16 * 1024 * 1024).await {
             Ok(buf) => buf,
@@ -1263,9 +1282,8 @@ async fn handle_quic_connection(
             signature,
         } = &message
         {
-            if relayed
-                && authenticated_peer_id.is_none()
-                && local_relay::address_for(device_id) == Some(remote_addr)
+            if authenticated_peer_id.is_none()
+                && (!relayed || local_relay::address_for(device_id) == Some(remote_addr))
                 && manager
                     .sync_engine
                     .storage()
@@ -1274,7 +1292,10 @@ async fn handle_quic_connection(
                 && verify_relay_hello(&conn, device_id, signature)
             {
                 authenticated_peer_id = Some(device_id.clone());
-                manager.record_relay_contact(device_id, remote_addr).await;
+                verified_identity = true;
+                if relayed {
+                    manager.record_relay_contact(device_id, remote_addr).await;
+                }
                 send.write_all(&serde_json::to_vec(&P2PMessage::RelayHelloAck)?)
                     .await?;
             }
@@ -1283,6 +1304,10 @@ async fn handle_quic_connection(
         }
 
         if let P2PMessage::Hello { device_id, .. } = &message {
+            if authenticated_peer_id.is_some() {
+                send.finish()?;
+                continue;
+            }
             let is_trusted = manager
                 .sync_engine
                 .storage()
@@ -1298,6 +1323,18 @@ async fn handle_quic_connection(
         } else if authenticated_peer_id.is_none() {
             warn!("Rejected unauthenticated P2P request from {}", remote_addr);
             let _ = send.finish();
+            continue;
+        }
+
+        if let P2PMessage::FolderShares { folder_ids } = &message {
+            if verified_identity {
+                if let Some(peer) = authenticated_peer_id.as_deref() {
+                    manager.receive_folder_offers(peer, folder_ids)?;
+                    send.write_all(&serde_json::to_vec(&P2PMessage::FolderSharesAck)?)
+                        .await?;
+                }
+            }
+            send.finish()?;
             continue;
         }
 
@@ -1339,7 +1376,17 @@ async fn handle_quic_connection(
             is_deleted,
         } = &message
         {
-            if let Ok(Some(_)) = manager.sync_engine.storage().get_folder(folder_id) {
+            let storage = manager.sync_engine.storage();
+            let accepted = authenticated_peer_id.as_deref().is_some_and(|peer| {
+                storage
+                    .list_folder_devices(folder_id)
+                    .is_ok_and(|ids| ids.iter().any(|id| id == peer))
+            });
+            if accepted
+                && storage
+                    .get_folder(folder_id)?
+                    .is_some_and(|folder| !folder.is_paused)
+            {
                 if *is_deleted {
                     let _ = manager
                         .sync_engine
