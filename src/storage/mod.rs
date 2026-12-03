@@ -619,7 +619,8 @@ impl StorageEngine {
         )?;
         if let Some(shares) = shares {
             let previous = {
-                let mut stmt = tx.prepare("SELECT device_id FROM folder_devices WHERE folder_id = ?1")?;
+                let mut stmt =
+                    tx.prepare("SELECT device_id FROM folder_devices WHERE folder_id = ?1")?;
                 let rows = stmt.query_map([&folder.folder_id], |row| row.get::<_, String>(0))?;
                 rows.collect::<SqlResult<Vec<_>>>()?
             };
@@ -716,7 +717,10 @@ impl StorageEngine {
              SELECT folder_id, device_id, folder_id, ?2 FROM incoming_folder_shares WHERE folder_id = ?1",
             params![folder_id, chrono::Utc::now().timestamp_millis()],
         )?;
-        tx.execute("DELETE FROM folders WHERE folder_id = ?1", params![folder_id])?;
+        tx.execute(
+            "DELETE FROM folders WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
         tx.commit()
     }
 
@@ -1920,8 +1924,18 @@ impl StorageEngine {
         &self,
         revision_hash: &str,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        let revision = self
+            .get_revision(revision_hash)?
+            .ok_or("Revision is unavailable")?;
         let chunk_hashes = self.get_revision_chunks(revision_hash)?;
-        self.read_chunks_payload(&chunk_hashes)
+        let payload = self.read_chunks_payload(&chunk_hashes)?;
+        if payload.len() as u64 != revision.file_size
+            || crate::chunker::Chunker::compute_manifest_hash(&chunk_hashes)
+                != revision.manifest_hash
+        {
+            return Err("Revision payload is incomplete".into());
+        }
+        Ok(payload)
     }
 
     /// Assembles file payload bytes directly from an ordered sequence of chunk hashes.
@@ -2062,16 +2076,18 @@ impl StorageEngine {
         &self,
         conflict_id: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let conflict = self.get_conflict(conflict_id)?;
-        if let Some(c) = conflict {
-            let path = PathBuf::from(&c.staged_payload_path);
-            if path.exists() {
-                let _ = fs::remove_file(path);
-            }
+        let path = self
+            .get_conflict(conflict_id)?
+            .map(|conflict| conflict.staged_payload_path);
+        self.resolve_conflict_retaining_payload(conflict_id)?;
+        if let Some(path) = path {
+            let _ = fs::remove_file(path);
         }
+        Ok(())
+    }
 
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+    pub(crate) fn resolve_conflict_retaining_payload(&self, conflict_id: &str) -> SqlResult<()> {
+        self.conn.lock().unwrap().execute(
             "UPDATE quarantine_conflicts SET status = 'RESOLVED' WHERE conflict_id = ?1",
             params![conflict_id],
         )?;

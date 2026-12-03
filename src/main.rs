@@ -172,6 +172,9 @@ enum ConflictCommands {
         /// Resolution choice: ACCEPT_LOCAL, ACCEPT_REMOTE, CUSTOM_MERGE, KEEP_BOTH
         #[arg(short, long)]
         action: String,
+        /// UTF-8 file containing the final text for CUSTOM_MERGE.
+        #[arg(long)]
+        merged_file: Option<PathBuf>,
     },
 }
 
@@ -444,7 +447,11 @@ async fn real_main(cli: Cli) -> Result<Outcome, Box<dyn std::error::Error + Send
                         eprintln!("Conflict '{}' not found", id);
                     }
                 }
-                ConflictCommands::Resolve { id, action } => {
+                ConflictCommands::Resolve {
+                    id,
+                    action,
+                    merged_file,
+                } => {
                     let act = match action.to_uppercase().as_str() {
                         "ACCEPT_LOCAL" => synapse_core::conflict::ResolveAction::AcceptLocal,
                         "ACCEPT_REMOTE" => synapse_core::conflict::ResolveAction::AcceptRemote,
@@ -455,14 +462,31 @@ async fn real_main(cli: Cli) -> Result<Outcome, Box<dyn std::error::Error + Send
                             return Ok(Outcome::Done);
                         }
                     };
+                    let merged_content = match (&act, merged_file) {
+                        (synapse_core::conflict::ResolveAction::CustomMerge, Some(path)) => {
+                            Some(std::fs::read_to_string(path)?)
+                        }
+                        (synapse_core::conflict::ResolveAction::CustomMerge, None) => {
+                            return Err("CUSTOM_MERGE requires --merged-file <path>".into());
+                        }
+                        (_, Some(_)) => {
+                            return Err("--merged-file applies only to CUSTOM_MERGE".into())
+                        }
+                        (_, None) => None,
+                    };
                     let (tx, _) = tokio::sync::broadcast::channel(10);
-                    let engine =
-                        synapse_core::conflict::ConflictEngine::new(storage, tx, "cli".into());
+                    let identity =
+                        synapse_core::p2p::NodeIdentity::load_or_generate(&config.home_dir)?;
+                    let engine = synapse_core::conflict::ConflictEngine::new(
+                        storage,
+                        tx,
+                        identity.device_id,
+                    );
                     engine.resolve(
                         &id,
                         &synapse_core::conflict::ResolveRequest {
                             action: act,
-                            merged_content: None,
+                            merged_content,
                         },
                     )?;
                     println!("Conflict '{}' successfully resolved.", id);

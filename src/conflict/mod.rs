@@ -8,7 +8,7 @@
 pub mod diff3;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -135,6 +135,7 @@ pub struct ConflictEngine {
     chunker: Chunker,
     event_sender: broadcast::Sender<CoreEvent>,
     device_id: String,
+    file_locks: [std::sync::Mutex<()>; 64],
 }
 
 impl ConflictEngine {
@@ -148,7 +149,22 @@ impl ConflictEngine {
             chunker: Chunker::default(),
             event_sender,
             device_id,
+            file_locks: std::array::from_fn(|_| std::sync::Mutex::new(())),
         }
+    }
+
+    pub(crate) fn lock_file(
+        &self,
+        folder_id: &str,
+        relative_path: &str,
+    ) -> std::sync::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        folder_id.hash(&mut hash);
+        relative_path.hash(&mut hash);
+        self.file_locks[(hash.finish() as usize) % self.file_locks.len()]
+            .lock()
+            .unwrap()
     }
 
     pub fn storage(&self) -> &StorageEngine {
@@ -207,8 +223,7 @@ impl ConflictEngine {
 
     /// Determines if a file is text (mergeable via diff3) or binary.
     pub fn is_text_file(path: &str, sample_bytes: &[u8]) -> bool {
-        // Null byte check
-        if sample_bytes.iter().take(8192).any(|&b| b == 0) {
+        if sample_bytes.contains(&0) || std::str::from_utf8(sample_bytes).is_err() {
             return false;
         }
 
@@ -228,8 +243,7 @@ impl ConflictEngine {
             }
         }
 
-        // UTF-8 validation fallback
-        std::str::from_utf8(sample_bytes).is_ok()
+        true
     }
 
     /// Guess MIME type based on extension and content.
@@ -326,29 +340,27 @@ impl ConflictEngine {
             return Ok(true);
         }
 
-        let is_text = policy == crate::state::ConflictPolicy::ThreeWayAuto
-            && Self::is_text_file(relative_path, &local_payload)
-            && Self::is_text_file(relative_path, remote_payload);
-
-        let mut auto_merge_attempted = false;
+        let base_payload =
+            base_rev.and_then(|revision| self.storage.read_file_from_revision(revision).ok());
+        let merge_inputs = base_payload.as_deref().and_then(|base| {
+            if policy != crate::state::ConflictPolicy::ThreeWayAuto
+                || !Self::is_text_file(relative_path, base)
+                || !Self::is_text_file(relative_path, &local_payload)
+                || !Self::is_text_file(relative_path, remote_payload)
+            {
+                return None;
+            }
+            Some((
+                std::str::from_utf8(base).ok()?,
+                std::str::from_utf8(&local_payload).ok()?,
+                std::str::from_utf8(remote_payload).ok()?,
+            ))
+        });
+        let auto_merge_attempted = merge_inputs.is_some();
         let mut overlapping_lines = 0;
 
-        // Tier 1: Try automated 3-way semantic merge for text files
-        if is_text {
-            auto_merge_attempted = true;
-            let base_payload = match base_rev {
-                Some(brev) => self
-                    .storage
-                    .read_file_from_revision(brev)
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
-
-            let base_str = String::from_utf8_lossy(&base_payload);
-            let local_str = String::from_utf8_lossy(&local_payload);
-            let remote_str = String::from_utf8_lossy(remote_payload);
-
-            match diff3::merge3(&base_str, &local_str, &remote_str) {
+        if let Some((base_str, local_str, remote_str)) = merge_inputs {
+            match diff3::merge3(base_str, local_str, remote_str) {
                 diff3::MergeResult::Clean(merged_text) => {
                     info!(
                         "Tier 1 Clean 3-Way Auto-Merge succeeded for {}/{}",
@@ -473,10 +485,15 @@ impl ConflictEngine {
         };
 
         let local_path = safe_join(Path::new(&folder.local_path), &conflict.relative_path)?;
+        let _file_guard = self.lock_file(&conflict.folder_id, &conflict.relative_path);
 
         match req.action {
-            ResolveAction::AcceptLocal => {
-                info!("Resolving conflict {} with ACCEPT_LOCAL", conflict_id);
+            ResolveAction::AcceptLocal | ResolveAction::KeepBoth => {
+                let keep_both = matches!(req.action, ResolveAction::KeepBoth);
+                if keep_both && !Path::new(&conflict.staged_payload_path).is_file() {
+                    return Err("The quarantined remote version is unavailable".into());
+                }
+                info!(conflict_id, keep_both, "Resolving with the local version");
                 let local_meta = fs::metadata(&local_path).ok();
                 let mtime_nanos = local_meta
                     .as_ref()
@@ -502,7 +519,12 @@ impl ConflictEngine {
                     mtime_nanos,
                 )?;
 
-                self.storage.resolve_conflict(conflict_id)?;
+                if keep_both {
+                    self.storage
+                        .resolve_conflict_retaining_payload(conflict_id)?;
+                } else {
+                    self.storage.resolve_conflict(conflict_id)?;
+                }
 
                 let _ = self.event_sender.send(CoreEvent::FileChanged {
                     folder_id: conflict.folder_id.clone(),
@@ -512,26 +534,24 @@ impl ConflictEngine {
             }
             ResolveAction::AcceptRemote => {
                 info!("Resolving conflict {} with ACCEPT_REMOTE", conflict_id);
-                let staged_path = PathBuf::from(&conflict.staged_payload_path);
-                if staged_path.exists() {
-                    let remote_bytes = fs::read(&staged_path)?;
-                    atomic_write_file(&local_path, &remote_bytes, None, None)?;
-
-                    let rev = self.commit_revision(
-                        &conflict.folder_id,
-                        &conflict.relative_path,
-                        &remote_bytes,
-                        vec![conflict.remote_revision.clone()],
-                        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
-                    )?;
-
-                    let _ = self.event_sender.send(CoreEvent::FileChanged {
-                        folder_id: conflict.folder_id.clone(),
-                        relative_path: conflict.relative_path.clone(),
-                        revision: rev.revision_hash,
-                    });
-                }
+                let remote_bytes = fs::read(&conflict.staged_payload_path)?;
+                atomic_write_file(&local_path, &remote_bytes, None, None)?;
+                let rev = self.commit_revision(
+                    &conflict.folder_id,
+                    &conflict.relative_path,
+                    &remote_bytes,
+                    vec![
+                        conflict.local_revision.clone(),
+                        conflict.remote_revision.clone(),
+                    ],
+                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+                )?;
                 self.storage.resolve_conflict(conflict_id)?;
+                let _ = self.event_sender.send(CoreEvent::FileChanged {
+                    folder_id: conflict.folder_id.clone(),
+                    relative_path: conflict.relative_path.clone(),
+                    revision: rev.revision_hash,
+                });
             }
             ResolveAction::CustomMerge => {
                 info!("Resolving conflict {} with CUSTOM_MERGE", conflict_id);
@@ -551,61 +571,6 @@ impl ConflictEngine {
                         conflict.remote_revision.clone(),
                     ],
                     chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
-                )?;
-
-                self.storage.resolve_conflict(conflict_id)?;
-
-                let _ = self.event_sender.send(CoreEvent::FileChanged {
-                    folder_id: conflict.folder_id.clone(),
-                    relative_path: conflict.relative_path.clone(),
-                    revision: merge_rev.revision_hash,
-                });
-            }
-            ResolveAction::KeepBoth => {
-                info!("Resolving conflict {} with KEEP_BOTH", conflict_id);
-                let staged_path = PathBuf::from(&conflict.staged_payload_path);
-                if staged_path.exists() {
-                    let parent = local_path.parent().unwrap_or_else(|| Path::new(""));
-                    let file_stem = local_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("file");
-                    let ext = local_path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    let sidecar_name = if ext.is_empty() {
-                        format!("{}.conflict-{}", file_stem, conflict_id)
-                    } else {
-                        format!("{}.conflict-{}.{}", file_stem, conflict_id, ext)
-                    };
-                    let sidecar_path = parent.join(&sidecar_name);
-                    fs::copy(&staged_path, &sidecar_path)?;
-                }
-
-                let local_meta = fs::metadata(&local_path).ok();
-                let mtime_nanos = local_meta
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos() as i64)
-                    .unwrap_or_else(|| chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
-
-                let local_bytes = if local_path.exists() {
-                    fs::read(&local_path)?
-                } else {
-                    Vec::new()
-                };
-
-                let merge_rev = self.commit_revision(
-                    &conflict.folder_id,
-                    &conflict.relative_path,
-                    &local_bytes,
-                    vec![
-                        conflict.local_revision.clone(),
-                        conflict.remote_revision.clone(),
-                    ],
-                    mtime_nanos,
                 )?;
 
                 self.storage.resolve_conflict(conflict_id)?;

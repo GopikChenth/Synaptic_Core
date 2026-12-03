@@ -13,6 +13,7 @@ mod local_relay;
 pub mod nat;
 pub mod pairing;
 pub mod relay;
+mod revision_history;
 pub mod swarm;
 pub mod throttle;
 
@@ -89,6 +90,8 @@ pub enum P2PMessage {
         folder_id: String,
         relative_path: String,
         revision: RevisionNode,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestors: Vec<RevisionRecord>,
         chunk_hashes: Vec<String>,
         #[serde(default)]
         is_deleted: bool,
@@ -626,6 +629,20 @@ impl P2PManager {
                         revisions.push(revision);
                     }
                 }
+                let roots: Vec<String> = revisions
+                    .iter()
+                    .flat_map(|record| [&record.parent_1, &record.parent_2])
+                    .filter_map(|parent| parent.clone())
+                    .collect();
+                let heads = revisions
+                    .iter()
+                    .map(|record| record.revision_hash.clone())
+                    .collect::<std::collections::HashSet<_>>();
+                revisions.extend(
+                    self.revision_history(&roots)?
+                        .into_iter()
+                        .filter(|revision| !heads.contains(&revision.revision_hash)),
+                );
                 Ok(Some(P2PMessage::IndexResponse {
                     folder_id,
                     files,
@@ -663,6 +680,7 @@ impl P2PManager {
                 folder_id,
                 relative_path,
                 revision,
+                ancestors,
                 chunk_hashes,
                 is_deleted,
             } => {
@@ -672,6 +690,7 @@ impl P2PManager {
                             .sync_engine
                             .mark_local_deleted(&folder_id, &relative_path);
                     } else {
+                        self.import_revision_history(&revision.parent_hashes, &ancestors)?;
                         let author_id = revision.author_device_id.clone();
                         let _ = self
                             .fetch_chunks_and_reconcile(
@@ -1035,6 +1054,7 @@ impl P2PManager {
                         mtime_nanos: rev_rec.created_at,
                     };
 
+                    self.import_revision_history(&rev_node.parent_hashes, revisions)?;
                     let empty_chunks = Vec::new();
                     let chunk_hashes = chunk_lists
                         .get(&rev_rec.revision_hash)
@@ -1146,7 +1166,9 @@ impl P2PManager {
             mtime_nanos: rev_rec.created_at,
         };
 
+        let ancestors = self.revision_history(&rev_node.parent_hashes)?;
         let notice = P2PMessage::FileNotice {
+            ancestors,
             folder_id: folder_id.to_string(),
             relative_path: relative_path.to_string(),
             revision: rev_node,
@@ -1372,6 +1394,7 @@ async fn handle_quic_connection(
             folder_id,
             relative_path,
             revision,
+            ancestors,
             chunk_hashes,
             is_deleted,
         } = &message
@@ -1392,6 +1415,7 @@ async fn handle_quic_connection(
                         .sync_engine
                         .mark_local_deleted(folder_id, relative_path);
                 } else {
+                    manager.import_revision_history(&revision.parent_hashes, ancestors)?;
                     let _ = manager
                         .fetch_chunks_and_reconcile(
                             folder_id,

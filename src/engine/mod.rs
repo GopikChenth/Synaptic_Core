@@ -282,6 +282,7 @@ impl SyncEngine {
         }
 
         let rel_clean = sanitize_relative_path(relative_path);
+        let _file_guard = self.conflict_engine.lock_file(folder_id, &rel_clean);
         let full_path = PathBuf::from(&folder.local_path).join(&rel_clean);
         if !full_path.exists() {
             return Ok(false);
@@ -304,6 +305,19 @@ impl SyncEngine {
         }
 
         let data = fs::read(&full_path)?;
+        if let Some(record) = &existing {
+            if !record.is_deleted && record.size == data.len() as u64 {
+                if let Some(revision) = self.storage.get_revision(&record.current_revision)? {
+                    let (_, manifest) = self.chunker.chunk_metadata_only(&data);
+                    if revision.manifest_hash == manifest {
+                        let mut current = record.clone();
+                        current.mtime_nanos = mtime_nanos;
+                        self.storage.upsert_file(&current)?;
+                        return Ok(false);
+                    }
+                }
+            }
+        }
         let parent_hashes = existing
             .as_ref()
             .map(|e| vec![e.current_revision.clone()])
@@ -334,6 +348,7 @@ impl SyncEngine {
         relative_path: &str,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let rel_clean = sanitize_relative_path(relative_path);
+        let _file_guard = self.conflict_engine.lock_file(folder_id, &rel_clean);
         if rel_clean.is_empty() {
             return Ok(false);
         }
@@ -359,6 +374,7 @@ impl SyncEngine {
         path: &Path,
     ) -> Result<(), crate::BoxError> {
         let relative_path = sanitize_relative_path(relative_path);
+        let _file_guard = self.conflict_engine.lock_file(folder_id, &relative_path);
         if !relative_path.is_empty()
             && !path.try_exists()?
             && self.storage.mark_file_deleted(folder_id, &relative_path)?
@@ -415,6 +431,7 @@ impl SyncEngine {
             if rel_clean.is_empty() {
                 return Err("Refusing to apply a remote revision with an empty path".into());
             }
+            let _file_guard = self.conflict_engine.lock_file(folder_id, &rel_clean);
             let base_path = PathBuf::from(&folder.local_path);
             let local_path = safe_join(&base_path, relative_path)?;
 

@@ -258,6 +258,86 @@ async fn test_tier1_automated_3way_merge() {
     assert_eq!(conflicts.len(), 0);
 }
 
+#[test]
+fn unreadable_ancestry_and_invalid_utf8_are_quarantined() {
+    let harness = TestHarness::new();
+    let root = harness.temp_dir.join("unmergeable");
+    fs::create_dir_all(&root).unwrap();
+    harness
+        .storage
+        .add_folder(&FolderRecord::new("unmergeable", root.to_string_lossy()))
+        .unwrap();
+
+    for (name, base, local, remote) in [
+        (
+            "missing-base.md",
+            None,
+            b"same bytes".as_slice(),
+            b"same bytes".as_slice(),
+        ),
+        (
+            "invalid-text.md",
+            Some(
+                b"first
+second
+"
+                .as_slice(),
+            ),
+            b"\xff
+second
+",
+            b"first
+other
+",
+        ),
+    ] {
+        let conflict_engine = harness.sync_engine.conflict_engine();
+        let base = base.map(|bytes| {
+            conflict_engine
+                .commit_revision("unmergeable", name, bytes, vec![], 0)
+                .unwrap()
+        });
+        let parents = base
+            .iter()
+            .map(|revision| revision.revision_hash.clone())
+            .collect::<Vec<_>>();
+        let local_revision = conflict_engine
+            .commit_revision("unmergeable", name, local, parents.clone(), 1)
+            .unwrap();
+        fs::write(root.join(name), local).unwrap();
+        let chunker = Chunker::default();
+        let (chunks, manifest) = chunker.chunk_slice(remote);
+        let remote_revision = RevisionNode::new(
+            parents,
+            manifest,
+            "remote".into(),
+            42,
+            2,
+            remote.len() as u64,
+        );
+        let hashes = chunks
+            .iter()
+            .map(|(info, _)| info.chunk_hash.clone())
+            .collect::<Vec<_>>();
+        harness
+            .sync_engine
+            .reconcile_remote_revision("unmergeable", name, &remote_revision, &hashes, remote)
+            .unwrap();
+
+        assert_eq!(fs::read(root.join(name)).unwrap(), local);
+        let conflict = harness
+            .storage
+            .list_pending_conflicts()
+            .unwrap()
+            .into_iter()
+            .find(|conflict| conflict.relative_path == name)
+            .expect("must quarantine without a valid text ancestor");
+        assert_eq!(conflict.local_revision, local_revision.revision_hash);
+        assert_eq!(fs::read(conflict.staged_payload_path).unwrap(), remote);
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+}
+
 // =============================================================================
 // TEST 2: TIER 2 VIRTUAL QUARANTINE ZERO DISK POLLUTION
 // =============================================================================
@@ -1427,16 +1507,18 @@ async fn test_conflict_endpoints_diff_and_resolution_actions() {
     let on_disk_orig = fs::read_to_string(folder_path.join("keep_both.txt")).unwrap();
     assert_eq!(on_disk_orig, local_text_4);
 
-    // Sidecar file created with remote content
-    let sidecar_name = format!("keep_both.conflict-{}.txt", cnf_id_4);
-    let sidecar_path = folder_path.join(&sidecar_name);
-    assert!(
-        sidecar_path.exists(),
-        "Sidecar conflict file must be created on disk"
-    );
-    let on_disk_sidecar = fs::read_to_string(&sidecar_path).unwrap();
-    assert_eq!(on_disk_sidecar, remote_text_4);
-
+    let conflict = harness.storage.get_conflict(&cnf_id_4).unwrap().unwrap();
+    let retained = std::path::Path::new(&conflict.staged_payload_path);
+    assert!(retained.starts_with(harness.storage.quarantine_dir()));
+    assert_eq!(fs::read_to_string(retained).unwrap(), remote_text_4);
+    let working_names: Vec<_> = fs::read_dir(&folder_path)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(!working_names
+        .iter()
+        .any(|name| name.to_string_lossy().contains(".conflict-")));
     assert_eq!(harness.storage.list_pending_conflicts().unwrap().len(), 0);
 }
 

@@ -162,6 +162,8 @@ pub struct DiffResponse {
     pub base: String,
     pub local: String,
     pub remote: String,
+    pub base_available: bool,
+    pub is_text: bool,
     pub hunks: Vec<DiffHunk>,
 }
 
@@ -1664,42 +1666,79 @@ async fn get_conflict_diff(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
 
-    let folder = match state.sync_engine.storage().get_folder(&conflict.folder_id) {
-        Ok(Some(f)) => f,
-        _ => return (StatusCode::NOT_FOUND, "Folder missing").into_response(),
+    let storage = state.sync_engine.storage();
+    let local_bytes = match storage.read_file_from_revision(&conflict.local_revision) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("Local revision is unavailable: {error}"),
+            )
+                .into_response()
+        }
     };
-
-    let local_bytes = fs::read(PathBuf::from(&folder.local_path).join(&conflict.relative_path))
-        .unwrap_or_default();
-    let remote_bytes = fs::read(&conflict.staged_payload_path).unwrap_or_default();
-    let base_bytes = match &conflict.base_revision {
-        Some(rev) => state
-            .sync_engine
-            .storage()
-            .read_file_from_revision(rev)
-            .unwrap_or_default(),
-        None => Vec::new(),
+    let remote_bytes = match fs::read(&conflict.staged_payload_path)
+        .map_err(crate::BoxError::from)
+        .or_else(|_| storage.read_file_from_revision(&conflict.remote_revision))
+    {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("Remote revision is unavailable: {error}"),
+            )
+                .into_response()
+        }
     };
+    let base_bytes = conflict
+        .base_revision
+        .as_deref()
+        .and_then(|revision| storage.read_file_from_revision(revision).ok());
+    let is_text =
+        crate::conflict::ConflictEngine::is_text_file(&conflict.relative_path, &local_bytes)
+            && crate::conflict::ConflictEngine::is_text_file(
+                &conflict.relative_path,
+                &remote_bytes,
+            );
+    let base_text = base_bytes.as_deref().and_then(|bytes| {
+        crate::conflict::ConflictEngine::is_text_file(&conflict.relative_path, bytes)
+            .then(|| std::str::from_utf8(bytes).ok())
+            .flatten()
+    });
 
-    let base_str = String::from_utf8_lossy(&base_bytes).to_string();
-    let local_str = String::from_utf8_lossy(&local_bytes).to_string();
-    let remote_str = String::from_utf8_lossy(&remote_bytes).to_string();
-
-    let hunks = match diff3::merge3(&base_str, &local_str, &remote_str) {
-        diff3::MergeResult::Conflict { hunks, .. } => hunks,
-        diff3::MergeResult::Clean(_) => vec![DiffHunk {
-            hunk_type: diff3::HunkType::Unchanged,
-            base_lines: base_str.lines().map(|s| s.to_string()).collect(),
-            local_lines: local_str.lines().map(|s| s.to_string()).collect(),
-            remote_lines: remote_str.lines().map(|s| s.to_string()).collect(),
-        }],
+    let (local_str, remote_str) = if is_text {
+        (
+            String::from_utf8(local_bytes).expect("checked UTF-8"),
+            String::from_utf8(remote_bytes).expect("checked UTF-8"),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let hunks = if is_text {
+        match base_text.map(|base| diff3::merge3(base, &local_str, &remote_str)) {
+            Some(diff3::MergeResult::Conflict { hunks, .. }) => hunks,
+            _ => vec![DiffHunk {
+                hunk_type: diff3::HunkType::Conflict,
+                base_lines: base_text
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+                local_lines: local_str.lines().map(str::to_owned).collect(),
+                remote_lines: remote_str.lines().map(str::to_owned).collect(),
+            }],
+        }
+    } else {
+        Vec::new()
     };
 
     Json(DiffResponse {
         conflict_id: conflict.conflict_id,
         folder_id: conflict.folder_id,
         relative_path: conflict.relative_path,
-        base: base_str,
+        base: base_text.unwrap_or_default().to_owned(),
+        base_available: base_text.is_some(),
+        is_text,
         local: local_str,
         remote: remote_str,
         hunks,

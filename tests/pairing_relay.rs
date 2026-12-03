@@ -239,6 +239,129 @@ async fn test_relay_pairing() -> [PathBuf; 2] {
         .expect("file did not sync over the local relay");
     }
 
+    let merge_name = "offline-edits.md";
+    let base = b"first
+separator
+last
+";
+    std::fs::write(a_folder.join(merge_name), base).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while std::fs::read(b_folder.join(merge_name)).ok().as_deref() != Some(base) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the common ancestor did not sync");
+
+    for (engine, peer) in [(&a, &b), (&b, &a)] {
+        client
+            .post(format!("{}/api/v1/devices/{}/pause", engine.url, peer.id))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    for (engine, path, bytes) in [
+        (
+            &a,
+            &a_folder,
+            b"desktop draft
+separator
+last
+"
+            .as_slice(),
+        ),
+        (
+            &a,
+            &a_folder,
+            b"desktop updated
+separator
+last
+"
+            .as_slice(),
+        ),
+        (
+            &b,
+            &b_folder,
+            b"first
+separator
+mobile edit
+"
+            .as_slice(),
+        ),
+    ] {
+        let db = synapse_core::storage::StorageEngine::new(&engine.home).unwrap();
+        std::fs::write(path.join(merge_name), bytes).unwrap();
+        client
+            .post(format!("{}/api/v1/folders/relay-test/rescan", engine.url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let file = db.get_file("relay-test", merge_name).unwrap().unwrap();
+                if db
+                    .read_file_from_revision(&file.current_revision)
+                    .ok()
+                    .as_deref()
+                    == Some(bytes)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("offline edit was not recorded");
+    }
+
+    for (engine, peer) in [(&a, &b), (&b, &a)] {
+        client
+            .post(format!("{}/api/v1/devices/{}/resume", engine.url, peer.id))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    std::fs::write(
+        a_folder.join(merge_name),
+        b"desktop final
+separator
+last
+",
+    )
+    .unwrap();
+    client
+        .post(format!("{}/api/v1/folders/relay-test/rescan", a.url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let merged = b"desktop final
+separator
+mobile edit
+";
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while std::fs::read(b_folder.join(merge_name)).ok().as_deref() != Some(merged) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("peer did not merge non-overlapping edits with unseen intermediate revisions");
+    {
+        let db = synapse_core::storage::StorageEngine::new(&b.home).unwrap();
+        let file = db.get_file("relay-test", merge_name).unwrap().unwrap();
+        let merged_revision = db.get_revision(&file.current_revision).unwrap().unwrap();
+        assert!(merged_revision.parent_1.is_some() && merged_revision.parent_2.is_some());
+    }
+    assert!(list(&client, &b, "/api/v1/conflicts").await.is_empty());
+
     let removed = client
         .delete(format!("{}/rest/config/folders/relay-test", a.url))
         .send()
