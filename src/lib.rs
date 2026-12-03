@@ -507,6 +507,11 @@ impl SynapseCore {
                 Ok(task) => background.push(task),
                 Err(error) => warn!(%error, "Pairing relay could not start"),
             }
+            match self.p2p_manager.start_local_relay(endpoint) {
+                Ok(Some(task)) => background.push(task),
+                Ok(None) => {}
+                Err(error) => warn!(%error, "Local sync relay could not start"),
+            }
         }
         if self.config.install_signal_handlers {
             let tx = self.shutdown_tx.clone();

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
 mod relay;
+pub(super) use relay::relay_base;
 pub use relay::serve_pairing_relay;
 
 use ed25519_dalek::{Signature, Signer, VerifyingKey};

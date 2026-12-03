@@ -265,8 +265,10 @@ cargo test
 
 Synapse can use an HTTPS relay to deliver signed pairing requests and approvals
 when LAN discovery packets cannot reach a peer. Both devices must use the same
-relay URL. Pairing remains manual. File transfers still use the engine's normal
-peer transport.
+relay URL. Pairing remains manual. The loopback relay also carries encrypted QUIC
+traffic for paired peers when a direct sync connection cannot be reached.
+The clients verify each other's identities before using the relayed connection.
+Folder sharing still controls which files can be requested through the local relay.
 
 To run the pairing relay on a host with HTTPS:
 
@@ -274,11 +276,12 @@ To run the pairing relay on a host with HTTPS:
 synapse-core pairing-relay --listen 127.0.0.1:8443
 ```
 
-Configure your HTTPS reverse proxy to forward `/v1/pairing/` to that loopback
-listener. Use a single relay instance for a given URL because the mailbox lives
+For remote pairing, configure your HTTPS reverse proxy to forward
+`/v1/pairing/` to that loopback listener. File sync through the relay supports
+the local loopback setup below. Use a single relay instance for a given URL because the mailbox lives
 in memory. Requests expire after three minutes. The host can see pairing
-metadata such as device IDs and names. The relay never receives device private
-keys, file contents, or access to the engine control API.
+metadata such as device IDs and names. File contents stay encrypted between
+the two paired engines.
 
 Set the URL per engine with `--pairing-relay`, `SYNAPSE_PAIRING_RELAY`, or a
 `pairing-relay-url` text file in the engine home directory. To enable it for both

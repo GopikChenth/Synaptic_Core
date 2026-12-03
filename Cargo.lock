@@ -1839,6 +1839,7 @@ dependencies = [
  "similar",
  "socket2",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-http",
  "tracing",

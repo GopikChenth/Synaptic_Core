@@ -89,7 +89,7 @@ async fn wait_for_peer(client: &Client, engine: &Engine, path: &str, peer: &Engi
 }
 
 #[test]
-fn relay_delivers_request_and_approval_with_discovery_ports_isolated() {
+fn relay_pairs_and_syncs_with_discovery_ports_isolated() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let homes = runtime.block_on(test_relay_pairing());
     drop(runtime);
@@ -145,11 +145,81 @@ async fn test_relay_pairing() -> [PathBuf; 2] {
     let recipient = wait_for_peer(&client, &a, devices, &b).await;
     assert_eq!(sender["is_trusted"], true);
     assert_eq!(recipient["is_trusted"], true);
-    assert_eq!(sender["online"], false);
-    assert_eq!(recipient["online"], false);
     assert_eq!(sender["addresses"], json!([]));
     assert_eq!(recipient["addresses"], json!([]));
     assert!(list(&client, &b, pending).await.is_empty());
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let a_online = list(&client, &a, devices).await[0]["online"] == true;
+            let b_online = list(&client, &b, devices).await[0]["online"] == true;
+            if a_online && b_online {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("relay-only paired devices stayed offline");
+
+    let a_folder = a.home.join("share");
+    let b_folder = b.home.join("share");
+    for (engine, peer, path) in [(&a, &b, &a_folder), (&b, &a, &b_folder)] {
+        std::fs::create_dir(&path).unwrap();
+        client
+            .post(format!("{}/api/v1/folders", engine.url))
+            .json(&json!({"folder_id": "relay-test", "local_path": path}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        client
+            .post(format!(
+                "{}/api/v1/folders/relay-test/devices/{}",
+                engine.url, peer.id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    for (origin, from, to, file, bytes) in [
+        (
+            &a,
+            &a_folder,
+            &b_folder,
+            "from-windows.txt",
+            b"relay carried the first file".as_slice(),
+        ),
+        (
+            &b,
+            &b_folder,
+            &a_folder,
+            "return.txt",
+            b"relay carried the return file".as_slice(),
+        ),
+    ] {
+        std::fs::write(from.join(file), bytes).unwrap();
+        client
+            .post(format!("{}/api/v1/folders/relay-test/rescan", origin.url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if std::fs::read(to.join(file)).is_ok_and(|saved| saved == bytes) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("file did not sync over the local relay");
+    }
+
     let homes = [a.finish().await, b.finish().await];
     relay.abort();
     homes

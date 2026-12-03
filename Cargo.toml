@@ -23,6 +23,7 @@ path = "src/lib.rs"
 tokio = { version = "1.40", features = ["full", "test-util"] }
 futures = "0.3"
 futures-util = "0.3"
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
 
 # Web Server & WebSockets
 axum = { version = "0.7", features = ["ws", "macros"] }

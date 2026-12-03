@@ -1247,6 +1247,23 @@ impl StorageEngine {
         Ok(())
     }
 
+    pub(crate) fn chunk_shared_with_device(
+        &self,
+        chunk_hash: &str,
+        device_id: &str,
+    ) -> SqlResult<bool> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(
+              SELECT 1 FROM folder_devices shares
+              JOIN files f ON f.folder_id = shares.folder_id
+              JOIN file_chunks chunks ON chunks.revision_hash = f.current_revision
+              WHERE shares.device_id = ?2 AND f.is_deleted = 0 AND chunks.chunk_hash = ?1
+            )",
+            params![chunk_hash, device_id],
+            |row| row.get(0),
+        )
+    }
+
     pub fn list_folder_devices(&self, folder_id: &str) -> SqlResult<Vec<String>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT device_id FROM folder_devices WHERE folder_id = ?1")?;

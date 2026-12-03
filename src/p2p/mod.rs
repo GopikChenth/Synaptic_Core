@@ -8,6 +8,7 @@
 
 pub mod crypto;
 pub mod identity;
+mod local_relay;
 pub mod nat;
 pub mod pairing;
 pub mod relay;
@@ -24,6 +25,7 @@ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use quinn::{ClientConfig, Endpoint, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
@@ -45,7 +47,7 @@ pub const DEFAULT_P2P_PORT: u16 = 9190;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 21027;
 
 /// P2P wire message exchanged over QUIC streams.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum P2PMessage {
     Hello {
         device_id: String,
@@ -56,6 +58,11 @@ pub enum P2PMessage {
         #[serde(default)]
         cert_pin: Option<String>,
     },
+    RelayHello {
+        device_id: String,
+        signature: String,
+    },
+    RelayHelloAck,
     IndexRequest {
         folder_id: String,
     },
@@ -131,6 +138,8 @@ pub struct P2PManager {
     event_sender: broadcast::Sender<CoreEvent>,
     discovery_port: Arc<AtomicU16>,
     pairings: Arc<Mutex<pairing::Pairings>>,
+    relay_endpoint: Arc<Mutex<Option<Endpoint>>>,
+    relay_peers: Arc<Mutex<HashMap<String, (SocketAddr, std::time::Instant)>>>,
 }
 
 fn bind_discovery_socket(port: u16) -> Result<UdpSocket, Box<dyn std::error::Error + Send + Sync>> {
@@ -168,6 +177,8 @@ impl P2PManager {
             event_sender,
             discovery_port: Arc::new(AtomicU16::new(0)),
             pairings: Arc::new(Mutex::new(pairing::Pairings::default())),
+            relay_endpoint: Arc::default(),
+            relay_peers: Arc::default(),
         }
     }
 
@@ -244,6 +255,22 @@ impl P2PManager {
         );
         peer_count.store(presence.online_count(), Ordering::Relaxed);
         came_online
+    }
+
+    async fn record_relay_contact(&self, id: &str, address: SocketAddr) {
+        self.relay_peers
+            .lock()
+            .await
+            .insert(id.to_owned(), (address, std::time::Instant::now()));
+        let presence = self.sync_engine.peer_presence();
+        if presence.heard_from(id).is_some() {
+            self.peer_count
+                .store(presence.online_count(), Ordering::Relaxed);
+            let _ = self.event_sender.send(CoreEvent::PeerConnected {
+                peer_id: id.to_owned(),
+                addr: address.to_string(),
+            });
+        }
     }
 
     /// Periodically moves silent peers offline and emits `PEER_DISCONNECTED` for paired
@@ -529,6 +556,7 @@ impl P2PManager {
                 }
                 Ok(None)
             }
+            P2PMessage::RelayHello { .. } | P2PMessage::RelayHelloAck => Ok(None),
             P2PMessage::ChunkRequest { chunk_hash } => {
                 if let Some(data) = self.sync_engine.storage().get_chunk(&chunk_hash)? {
                     Ok(Some(P2PMessage::ChunkResponse { chunk_hash, data }))
@@ -661,6 +689,11 @@ impl P2PManager {
         &self,
         bind_addr: SocketAddr,
     ) -> Result<Endpoint, Box<dyn std::error::Error + Send + Sync>> {
+        let endpoint = Endpoint::server(self.quic_server_config()?, bind_addr)?;
+        Ok(endpoint)
+    }
+
+    fn quic_server_config(&self) -> Result<ServerConfig, crate::BoxError> {
         let cert_der = CertificateDer::from(self.tls_identity.certificate_der.clone());
         let priv_key = PrivatePkcs8KeyDer::from(self.tls_identity.private_key_der.clone());
 
@@ -670,8 +703,7 @@ impl P2PManager {
         let transport = Arc::get_mut(&mut server_config.transport).unwrap();
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
 
-        let endpoint = Endpoint::server(server_config, bind_addr)?;
-        Ok(endpoint)
+        Ok(server_config)
     }
 
     fn client_config_for_device(
@@ -717,10 +749,40 @@ impl P2PManager {
         address: SocketAddr,
     ) -> Result<(Endpoint, quinn::Connection), Box<dyn std::error::Error + Send + Sync>> {
         let client_config = self.client_config_for_device(device_id)?;
-        let endpoint = Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+        let endpoint = if local_relay::is_relayed(address) {
+            if local_relay::address_for(device_id) != Some(address) {
+                return Err("Invalid local relay route".into());
+            }
+            self.relay_endpoint
+                .lock()
+                .await
+                .clone()
+                .ok_or("Local sync relay is offline")?
+        } else {
+            Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?
+        };
         let connection = endpoint
             .connect_with(client_config, address, "synapse.p2p")?
             .await?;
+        if local_relay::is_relayed(address) {
+            let signature = self
+                .identity
+                .signing_key
+                .sign(&relay_session_proof(&connection)?);
+            let response = Self::send_on_connection(
+                &connection,
+                &P2PMessage::RelayHello {
+                    device_id: self.identity.device_id.clone(),
+                    signature: hex::encode(signature.to_bytes()),
+                },
+            )
+            .await?;
+            if !matches!(response, Some(P2PMessage::RelayHelloAck)) {
+                connection.close(1u32.into(), b"relay identity not accepted");
+                return Err("Remote device did not authorize the local relay connection".into());
+            }
+            return Ok((endpoint, connection));
+        }
         let folders = self
             .sync_engine
             .storage()
@@ -751,10 +813,52 @@ impl P2PManager {
         address: SocketAddr,
         message: P2PMessage,
     ) -> Result<Option<P2PMessage>, Box<dyn std::error::Error + Send + Sync>> {
-        let (endpoint, connection) = self.connect_to_peer(device_id, address).await?;
-        let response = Self::send_on_connection(&connection, &message).await?;
-        endpoint.close(0u32.into(), b"request complete");
-        Ok(response)
+        let (_endpoint, connection) = self.connect_to_peer(device_id, address).await?;
+        self.request_on_connection(&connection, &message).await
+    }
+
+    async fn request_on_connection(
+        &self,
+        connection: &quinn::Connection,
+        message: &P2PMessage,
+    ) -> Result<Option<P2PMessage>, crate::BoxError> {
+        let response = match message {
+            P2PMessage::FileNotice { chunk_hashes, .. } => {
+                tokio::select! {
+                    response = Self::send_on_connection(connection, message) => response,
+                    result = self.serve_notice_chunks(connection, chunk_hashes) => {
+                        result?;
+                        Ok(None)
+                    }
+                }
+            }
+            _ => Self::send_on_connection(connection, message).await,
+        };
+        connection.close(0u32.into(), b"request complete");
+        response
+    }
+
+    async fn serve_notice_chunks(
+        &self,
+        connection: &quinn::Connection,
+        offered: &[String],
+    ) -> Result<(), crate::BoxError> {
+        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            let bytes = recv.read_to_end(4096).await?;
+            if let Ok(P2PMessage::ChunkRequest { chunk_hash }) = serde_json::from_slice(&bytes) {
+                if offered.contains(&chunk_hash) {
+                    if let Some(data) = self.sync_engine.storage().get_chunk(&chunk_hash)? {
+                        send.write_all(&serde_json::to_vec(&P2PMessage::ChunkResponse {
+                            chunk_hash,
+                            data,
+                        })?)
+                        .await?;
+                    }
+                }
+            }
+            send.finish()?;
+        }
+        Ok(())
     }
 
     async fn fetch_chunk_on_connection(
@@ -950,7 +1054,7 @@ impl P2PManager {
         peer_addr: SocketAddr,
         folder_id: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let (endpoint, connection) = self.connect_to_peer(peer_device_id, peer_addr).await?;
+        let (_endpoint, connection) = self.connect_to_peer(peer_device_id, peer_addr).await?;
         let index_req = P2PMessage::IndexRequest {
             folder_id: folder_id.to_string(),
         };
@@ -964,7 +1068,7 @@ impl P2PManager {
         }) = response
         {
             if resp_folder_id != folder_id {
-                endpoint.close(0u32.into(), b"folder mismatch");
+                connection.close(0u32.into(), b"folder mismatch");
                 return Err("Index response folder ID mismatch".into());
             }
 
@@ -980,7 +1084,7 @@ impl P2PManager {
             .await?;
         }
 
-        endpoint.close(0u32.into(), b"sync complete");
+        connection.close(0u32.into(), b"sync complete");
         Ok(())
     }
 
@@ -1032,27 +1136,53 @@ impl P2PManager {
             is_deleted,
         };
 
-        let active_peers: Vec<(String, SocketAddr)> = {
-            let map = self.peers.lock().await;
-            map.values()
-                .map(|p| (p.device_id.clone(), p.addr))
-                .collect()
-        };
+        let direct = self
+            .peers
+            .lock()
+            .await
+            .values()
+            .map(|peer| (peer.device_id.clone(), peer.addr))
+            .collect::<HashMap<_, _>>();
+        let shared = self.sync_engine.storage().list_folder_devices(folder_id)?;
+        let ttl = self.sync_engine.peer_presence().ttl();
+        let mut relayed = self.relay_peers.lock().await;
+        relayed.retain(|_, (_, seen)| seen.elapsed() < ttl);
+        let mut targets = direct
+            .into_iter()
+            .map(|(id, address)| (id, (Some(address), None)))
+            .collect::<HashMap<_, _>>();
+        for (id, (address, _)) in relayed.iter() {
+            if shared.contains(id) {
+                targets.entry(id.clone()).or_default().1 = Some(*address);
+            }
+        }
+        drop(relayed);
 
-        for (peer_id, addr) in active_peers {
+        for (peer_id, (direct, relay)) in targets {
             if peer_id == self.identity.device_id {
                 continue;
             }
-            let notice_clone = match serde_json::to_value(&notice) {
-                Ok(v) => match serde_json::from_value::<P2PMessage>(v) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                },
-                Err(_) => continue,
-            };
+            let notice = notice.clone();
             let manager = self.clone();
             tokio::spawn(async move {
-                let _ = manager.request_peer(&peer_id, addr, notice_clone).await;
+                if let Some(address) = direct {
+                    if relay.is_none() {
+                        let _ = manager.request_peer(&peer_id, address, notice).await;
+                        return;
+                    }
+                    if let Ok(Ok((_endpoint, connection))) = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        manager.connect_to_peer(&peer_id, address),
+                    )
+                    .await
+                    {
+                        let _ = manager.request_on_connection(&connection, &notice).await;
+                        return;
+                    }
+                }
+                if let Some(address) = relay {
+                    let _ = manager.request_peer(&peer_id, address, notice).await;
+                }
             });
         }
 
@@ -1071,8 +1201,12 @@ impl P2PManager {
         };
 
         info!("Synapse Core QUIC P2P listening on {}", bind_addr);
-        let manager = Arc::new(self.clone());
+        self.accept_quic_connections(endpoint, Arc::new(self.clone()))
+            .await;
+        Ok(())
+    }
 
+    async fn accept_quic_connections(&self, endpoint: Endpoint, manager: Arc<Self>) {
         while let Some(conn) = endpoint.accept().await {
             let manager = manager.clone();
             tokio::spawn(async move {
@@ -1081,9 +1215,29 @@ impl P2PManager {
                 }
             });
         }
-
-        Ok(())
     }
+}
+
+fn relay_session_proof(conn: &quinn::Connection) -> Result<[u8; 32], crate::BoxError> {
+    let mut proof = [0; 32];
+    conn.export_keying_material(&mut proof, b"synapse-relay-session-v1", b"")
+        .map_err(|_| "Could not bind device authentication to the relay connection")?;
+    Ok(proof)
+}
+
+fn verify_relay_hello(conn: &quinn::Connection, device_id: &str, signature: &str) -> bool {
+    let mut key = [0; 32];
+    let mut sig = [0; 64];
+    if hex::decode_to_slice(device_id, &mut key).is_err()
+        || hex::decode_to_slice(signature, &mut sig).is_err()
+    {
+        return false;
+    }
+    let (Ok(key), Ok(proof)) = (VerifyingKey::from_bytes(&key), relay_session_proof(conn)) else {
+        return false;
+    };
+    key.verify_strict(&proof, &Signature::from_bytes(&sig))
+        .is_ok()
 }
 
 /// Handles incoming streams on an active QUIC connection.
@@ -1092,6 +1246,7 @@ async fn handle_quic_connection(
     manager: Arc<P2PManager>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let remote_addr = conn.remote_address();
+    let relayed = local_relay::is_relayed(remote_addr);
     let mut authenticated_peer_id: Option<String> = None;
     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
         let buf = match recv.read_to_end(16 * 1024 * 1024).await {
@@ -1103,6 +1258,30 @@ async fn handle_quic_connection(
             Err(_) => continue,
         };
 
+        if let P2PMessage::RelayHello {
+            device_id,
+            signature,
+        } = &message
+        {
+            if relayed
+                && authenticated_peer_id.is_none()
+                && local_relay::address_for(device_id) == Some(remote_addr)
+                && manager
+                    .sync_engine
+                    .storage()
+                    .get_device(device_id)?
+                    .is_some_and(|device| !device.is_paused && device.is_trusted)
+                && verify_relay_hello(&conn, device_id, signature)
+            {
+                authenticated_peer_id = Some(device_id.clone());
+                manager.record_relay_contact(device_id, remote_addr).await;
+                send.write_all(&serde_json::to_vec(&P2PMessage::RelayHelloAck)?)
+                    .await?;
+            }
+            let _ = send.finish();
+            continue;
+        }
+
         if let P2PMessage::Hello { device_id, .. } = &message {
             let is_trusted = manager
                 .sync_engine
@@ -1111,7 +1290,7 @@ async fn handle_quic_connection(
                 .ok()
                 .flatten()
                 .is_some_and(|device| !device.is_paused && device.is_trusted);
-            if !is_trusted {
+            if !is_trusted || relayed {
                 let _ = send.finish();
                 continue;
             }
@@ -1120,6 +1299,31 @@ async fn handle_quic_connection(
             warn!("Rejected unauthenticated P2P request from {}", remote_addr);
             let _ = send.finish();
             continue;
+        }
+
+        if relayed {
+            let Some(peer) = authenticated_peer_id.as_deref() else {
+                continue;
+            };
+            let storage = manager.sync_engine.storage();
+            let active = storage
+                .get_device(peer)?
+                .is_some_and(|device| device.is_trusted && !device.is_paused);
+            let authorized = match &message {
+                P2PMessage::FileNotice { folder_id, .. }
+                | P2PMessage::IndexRequest { folder_id } => storage
+                    .list_folder_devices(folder_id)?
+                    .iter()
+                    .any(|id| id == peer),
+                P2PMessage::ChunkRequest { chunk_hash } => {
+                    storage.chunk_shared_with_device(chunk_hash, peer)?
+                }
+                _ => false,
+            };
+            if !active || !authorized {
+                let _ = send.finish();
+                continue;
+            }
         }
 
         if matches!(message, P2PMessage::ClusterDevicesAnnouncement { .. }) {

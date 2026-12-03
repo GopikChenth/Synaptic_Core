@@ -135,6 +135,7 @@ fn server() -> Router {
         .route("/v1/pairing/inbox", post(inbox))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(Mailbox::default())
+        .merge(super::super::local_relay::router())
 }
 
 /// Serves ephemeral pairing mailboxes. Terminate public HTTPS at a reverse proxy.
@@ -148,7 +149,7 @@ pub async fn serve_pairing_relay(addr: SocketAddr) -> Result<(), BoxError> {
     Ok(())
 }
 
-fn relay_base(url: &str) -> Result<Url, BoxError> {
+pub(in crate::p2p) fn relay_base(url: &str) -> Result<Url, BoxError> {
     let mut url = Url::parse(url)?;
     let loopback = url.host_str().is_some_and(|host| {
         host.trim_matches(['[', ']'])
