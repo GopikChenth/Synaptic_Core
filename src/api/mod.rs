@@ -146,6 +146,10 @@ pub struct ConflictDetailsDto {
     pub base_revision: Option<String>,
     pub local_revision: String,
     pub remote_revision: String,
+    #[serde(default)]
+    pub local_deleted: bool,
+    #[serde(default)]
+    pub remote_deleted: bool,
     pub staged_payload_path: String,
     pub status: String,
     pub detected_at: i64,
@@ -346,6 +350,8 @@ impl ApiServer {
                 "/rest/cluster/pending/folders/:id/reject",
                 post(reject_pending_folder),
             )
+            .route("/api/v1/recoveries", get(list_deletion_recoveries))
+            .route("/api/v1/recoveries/:id/undo", post(undo_deletion))
             .route("/api/v1/conflicts", get(list_conflicts))
             .route("/api/v1/conflicts/:id", get(get_conflict_details))
             .route("/api/v1/conflicts/:id/base", get(get_conflict_base))
@@ -1547,8 +1553,45 @@ async fn reject_pending_folder(
 // ROUTE HANDLERS: CONFLICTS
 // =============================================================================
 
+async fn list_deletion_recoveries(State(state): State<AppState>) -> impl IntoResponse {
+    match state.sync_engine.storage().list_deletion_recoveries() {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn undo_deletion(
+    AxumPath(id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    match state.sync_engine.undo_deletion(&id) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => (StatusCode::CONFLICT, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Serialize)]
+struct ConflictListEntry {
+    #[serde(flatten)]
+    conflict: crate::storage::QuarantineConflict,
+    local_deleted: bool,
+    remote_deleted: bool,
+}
+
 async fn list_conflicts(State(state): State<AppState>) -> impl IntoResponse {
-    match state.sync_engine.storage().list_pending_conflicts() {
+    let storage = state.sync_engine.storage();
+    let list = storage.list_pending_conflicts().and_then(|list| {
+        list.into_iter()
+            .map(|conflict| {
+                Ok(ConflictListEntry {
+                    local_deleted: storage.is_deletion_revision(&conflict.local_revision)?,
+                    remote_deleted: storage.is_deletion_revision(&conflict.remote_revision)?,
+                    conflict,
+                })
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()
+    });
+    match list {
         Ok(list) => Json(list).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -1558,8 +1601,18 @@ async fn get_conflict_details(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    match state.sync_engine.storage().get_conflict(&id) {
-        Ok(Some(c)) => {
+    let storage = state.sync_engine.storage();
+    let conflict = storage.get_conflict(&id).and_then(|conflict| {
+        conflict
+            .map(|conflict| {
+                let local_deleted = storage.is_deletion_revision(&conflict.local_revision)?;
+                let remote_deleted = storage.is_deletion_revision(&conflict.remote_revision)?;
+                Ok((conflict, local_deleted, remote_deleted))
+            })
+            .transpose()
+    });
+    match conflict {
+        Ok(Some((c, local_deleted, remote_deleted))) => {
             let status = c.parsed_status();
             let dto = ConflictDetailsDto {
                 conflict_id: c.conflict_id,
@@ -1568,12 +1621,18 @@ async fn get_conflict_details(
                 base_revision: c.base_revision,
                 local_revision: c.local_revision,
                 remote_revision: c.remote_revision,
+                local_deleted,
+                remote_deleted,
                 staged_payload_path: c.staged_payload_path,
                 status: c.status.as_str().to_string(),
                 detected_at: c.detected_at,
                 available_actions: status
                     .available_actions()
                     .into_iter()
+                    .filter(|action| {
+                        !(local_deleted || remote_deleted)
+                            || !matches!(*action, "KEEP_BOTH" | "CUSTOM_MERGE")
+                    })
                     .map(String::from)
                     .collect(),
                 is_terminal: status.is_terminal(),
@@ -1667,7 +1726,12 @@ async fn get_conflict_diff(
     };
 
     let storage = state.sync_engine.storage();
-    let local_bytes = match storage.read_file_from_revision(&conflict.local_revision) {
+    let local_snapshot = match storage.is_deletion_revision(&conflict.local_revision) {
+        Ok(true) => Ok(Vec::new()),
+        Ok(false) => storage.read_file_from_revision(&conflict.local_revision),
+        Err(error) => Err(error.into()),
+    };
+    let local_bytes = match local_snapshot {
         Ok(bytes) => bytes,
         Err(error) => {
             return (

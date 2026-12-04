@@ -62,16 +62,45 @@ impl P2PManager {
                 .filter(|(_, peer)| peer == &device.device_id)
                 .map(|(id, _)| id.clone())
                 .collect();
-            let _ = tokio::time::timeout(Duration::from_secs(4), async {
+            let _ = tokio::time::timeout(Duration::from_secs(12), async {
                 let (_endpoint, conn) = self.connect_peer(&device.device_id, address, true).await?;
-                let reply =
-                    Self::send_on_connection(&conn, &P2PMessage::FolderShares { folder_ids }).await;
-                conn.close(0u32.into(), b"folder shares sent");
-                reply
+                Self::send_on_connection(&conn, &P2PMessage::FolderShares { folder_ids }).await?;
+                self.replay_deletions(&conn, &device.device_id).await?;
+                conn.close(0u32.into(), b"folder updates sent");
+                Ok::<(), BoxError>(())
             })
             .await;
         })
         .await;
+        Ok(())
+    }
+
+    async fn replay_deletions(&self, conn: &quinn::Connection, peer: &str) -> Result<(), BoxError> {
+        let storage = self.sync_engine.storage();
+        for file in storage.pending_deletions(peer)? {
+            if !storage
+                .get_folder(&file.folder_id)?
+                .is_some_and(|folder| folder.parsed_sync_mode().can_send())
+            {
+                continue;
+            }
+            let Some(revision) = self.sync_engine.current_deletion(&file)? else {
+                continue;
+            };
+            let ancestors = self.revision_history(&revision.parent_hashes)?;
+            let revision_hash = revision.revision_hash.clone();
+            let notice = P2PMessage::DeletionNotice {
+                folder_id: file.folder_id.clone(),
+                relative_path: file.relative_path.clone(),
+                revision,
+                ancestors,
+            };
+            let acknowledged = matches!(
+                tokio::time::timeout(Duration::from_secs(2), Self::send_on_connection(conn, &notice)).await,
+                Ok(Ok(Some(P2PMessage::DeletionAck { revision_hash: ack }))) if ack == revision_hash
+            );
+            storage.record_deletion_delivery(peer, &file, &revision_hash, acknowledged)?;
+        }
         Ok(())
     }
 

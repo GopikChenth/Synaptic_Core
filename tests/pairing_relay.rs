@@ -20,6 +20,10 @@ struct Engine {
 impl Engine {
     async fn start(relay: &str, discovery_port: u16, p2p_port: u16) -> Self {
         let home = std::env::temp_dir().join(format!("synapse-relay-{}", uuid::Uuid::new_v4()));
+        Self::start_at(home, relay, discovery_port, p2p_port).await
+    }
+
+    async fn start_at(home: PathBuf, relay: &str, discovery_port: u16, p2p_port: u16) -> Self {
         let core = SynapseCore::init(SynapseConfig {
             home_dir: home.clone(),
             api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -361,6 +365,110 @@ mobile edit
         assert!(merged_revision.parent_1.is_some() && merged_revision.parent_2.is_some());
     }
     assert!(list(&client, &b, "/api/v1/conflicts").await.is_empty());
+
+    // Take the receiver offline, delete two files, and restart the sender
+    // before reconnecting. An edit made while offline must survive.
+    let b_home = b.finish().await;
+    std::fs::write(b_folder.join("return.txt"), b"edited while offline").unwrap();
+    for name in ["from-windows.txt", "return.txt"] {
+        std::fs::remove_file(a_folder.join(name)).unwrap();
+    }
+    client
+        .post(format!("{}/api/v1/folders/relay-test/rescan", a.url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if list(&client, &a, "/api/v1/recoveries").await.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("deletions were not persisted before restart");
+
+    let a = Engine::start_at(a.finish().await, &relay_url, disc_a, quic_a).await;
+    let b = Engine::start_at(b_home, &relay_url, disc_b, quic_b).await;
+    let restored_path = b_folder.join("from-windows.txt");
+    let edited_path = b_folder.join("return.txt");
+    let (recovery, conflict) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let recovery = list(&client, &b, "/api/v1/recoveries")
+                .await
+                .into_iter()
+                .find(|row| row["relative_path"] == "from-windows.txt");
+            let conflict = list(&client, &b, "/api/v1/conflicts")
+                .await
+                .into_iter()
+                .find(|row| row["relative_path"] == "return.txt");
+            if let (Some(recovery), Some(conflict)) = (recovery, conflict) {
+                break (recovery, conflict);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("offline deletion did not replay after restart");
+    assert!(!restored_path.exists());
+    assert_eq!(
+        std::fs::read(&edited_path).unwrap(),
+        b"edited while offline"
+    );
+    assert_eq!(conflict["remote_deleted"], true);
+    let undo_url = format!(
+        "{}/api/v1/recoveries/{}/undo",
+        b.url,
+        recovery["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        client.post(&undo_url).send().await.unwrap().status(),
+        StatusCode::OK,
+    );
+    assert_eq!(
+        client.post(&undo_url).send().await.unwrap().status(),
+        StatusCode::CONFLICT,
+    );
+    assert_eq!(
+        std::fs::read(&restored_path).unwrap(),
+        b"relay carried the first file"
+    );
+
+    client
+        .post(format!(
+            "{}/api/v1/conflicts/{}/resolve",
+            b.url,
+            conflict["conflict_id"].as_str().unwrap()
+        ))
+        .json(&json!({"action": "ACCEPT_LOCAL"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while std::fs::read(a_folder.join("return.txt")).ok().as_deref()
+            != Some(b"edited while offline")
+            || std::fs::read(a_folder.join("from-windows.txt"))
+                .ok()
+                .as_deref()
+                != Some(b"relay carried the first file")
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("restored revisions did not sync back to the deleting peer");
+    assert!(std::fs::read_dir(&b_folder).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("sync-conflict")
+    }));
 
     let removed = client
         .delete(format!("{}/rest/config/folders/relay-test", a.url))

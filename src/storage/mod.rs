@@ -3,6 +3,9 @@
 //! Maintains file manifests, Merkle DAG revisions, chunk deduplication index,
 //! and quarantined conflict staging.
 
+mod deletions;
+pub use deletions::DeletionRecovery;
+
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -374,6 +377,28 @@ impl StorageEngine {
                 FOREIGN KEY (folder_id) REFERENCES folders(folder_id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS deletion_deliveries (
+                folder_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                acknowledged INTEGER NOT NULL,
+                attempted_at INTEGER NOT NULL,
+                PRIMARY KEY (folder_id, device_id, relative_path),
+                FOREIGN KEY (folder_id, device_id) REFERENCES folder_devices(folder_id, device_id)
+                    ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS deletion_recovery (
+                id TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                deletion_revision TEXT NOT NULL,
+                saved_revision TEXT NOT NULL,
+                deleted_at INTEGER NOT NULL,
+                FOREIGN KEY (folder_id) REFERENCES folders(folder_id) ON DELETE CASCADE
+            );
+
             -- Merkle Revision ancestry graph
             CREATE TABLE IF NOT EXISTS revisions (
                 revision_hash TEXT PRIMARY KEY,
@@ -502,6 +527,8 @@ impl StorageEngine {
             CREATE INDEX IF NOT EXISTS idx_revisions_parent1 ON revisions(parent_1);
             CREATE INDEX IF NOT EXISTS idx_revisions_parent2 ON revisions(parent_2);
             CREATE INDEX IF NOT EXISTS idx_conflicts_status ON quarantine_conflicts(status);
+            CREATE INDEX IF NOT EXISTS idx_quarantine_path
+                ON quarantine_conflicts(folder_id, relative_path, status);
             CREATE INDEX IF NOT EXISTS idx_folder_devices_folder ON folder_devices(folder_id);
             CREATE INDEX IF NOT EXISTS idx_file_versions_folder ON file_versions(folder_id);
             ",

@@ -15,7 +15,11 @@ use tokio::sync::broadcast;
 use tracing::{info, warn};
 
 use crate::chunker::Chunker;
-use crate::dag::RevisionNode;
+use crate::dag::{LcaResult, MerkleDag, RevisionNode};
+use crate::engine::deletions::{
+    deletion_revision, read_working_file, record_deletion, remove_saved_file,
+    restore_without_overwriting,
+};
 use crate::engine::fs_utils::{atomic_write_file, safe_join};
 use crate::storage::{FileRecord, RevisionRecord, StorageEngine};
 
@@ -446,6 +450,189 @@ impl ConflictEngine {
         Ok(false)
     }
 
+    pub(crate) fn stage_deletion_conflict(
+        &self,
+        local: &FileRecord,
+        remote: &RevisionNode,
+        base: Option<&str>,
+        remote_payload: &[u8],
+    ) -> Result<(), crate::BoxError> {
+        let key = serde_json::to_vec(&(
+            &local.folder_id,
+            &local.relative_path,
+            &local.current_revision,
+            &remote.revision_hash,
+        ))?;
+        let id = format!("cnf_{}", blake3::hash(&key).to_hex());
+        if self.storage.get_conflict(&id)?.is_some() {
+            return Ok(());
+        }
+        self.storage.stage_quarantine_conflict(
+            &id,
+            &local.folder_id,
+            &local.relative_path,
+            base,
+            &local.current_revision,
+            &remote.revision_hash,
+            remote_payload,
+        )?;
+        let _ = self
+            .event_sender
+            .send(CoreEvent::ConflictDetected(ConflictDetectedData {
+                conflict_id: id,
+                folder_id: local.folder_id.clone(),
+                relative_path: local.relative_path.clone(),
+                mime_type: Self::detect_mime_type(&local.relative_path, remote_payload),
+                local_version: VersionSummary {
+                    author: self.device_id.clone(),
+                    mtime: local.mtime_nanos,
+                    size: local.size,
+                },
+                remote_version: VersionSummary {
+                    author: remote.author_device_id.clone(),
+                    mtime: remote.mtime_nanos,
+                    size: remote.file_size,
+                },
+                auto_merge_attempted: false,
+                overlapping_lines_count: 0,
+            }));
+        Ok(())
+    }
+
+    pub(crate) fn close_reconciled_deletion_conflicts(
+        &self,
+        folder: &str,
+        path: &str,
+        current: &str,
+    ) -> Result<(), crate::BoxError> {
+        let dag = MerkleDag::new(&self.storage);
+        for (id, local, remote) in self.storage.pending_deletion_conflicts(folder, path)? {
+            if [&local, &remote].into_iter().all(|parent| {
+                matches!(
+                    dag.find_lca(current, parent),
+                    LcaResult::Identical | LcaResult::FastForwardLocal
+                )
+            }) {
+                self.storage.resolve_conflict(&id)?;
+                let _ = self.event_sender.send(CoreEvent::ConflictResolved {
+                    conflict_id: id,
+                    action: "SYNCED_RESOLUTION".to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_deletion(
+        &self,
+        conflict: &crate::storage::QuarantineConflict,
+        path: &Path,
+        req: &ResolveRequest,
+        remote_deleted: bool,
+    ) -> Result<(), crate::BoxError> {
+        let choose_remote = match req.action {
+            ResolveAction::AcceptLocal => false,
+            ResolveAction::AcceptRemote => true,
+            _ => return Err("Choose the file or the deletion for this conflict".into()),
+        };
+        let folder = &conflict.folder_id;
+        let relative = &conflict.relative_path;
+        let mut head = self
+            .storage
+            .get_file(folder, relative)?
+            .ok_or("Local revision is unavailable")?;
+        let dag = MerkleDag::new(&self.storage);
+        let relation = dag.find_lca(&head.current_revision, &conflict.local_revision);
+        if !matches!(relation, LcaResult::Identical | LcaResult::FastForwardLocal)
+            || head.is_deleted == remote_deleted
+            || !matches!(
+                dag.find_lca(&head.current_revision, &conflict.remote_revision),
+                LcaResult::Diverged { .. }
+            )
+        {
+            return Err("The file changed after this conflict was detected".into());
+        }
+
+        let working = read_working_file(path)?;
+        if head.is_deleted && working.is_some() {
+            return Err("A file already exists at the deleted path".into());
+        }
+        if !head.is_deleted && working.is_none() {
+            return Err("The working file is no longer available".into());
+        }
+        let choose_deletion = if choose_remote {
+            remote_deleted
+        } else {
+            head.is_deleted
+        };
+        let revision = if choose_deletion {
+            if let Some(bytes) = working.as_deref() {
+                if !self
+                    .storage
+                    .read_file_from_revision(&head.current_revision)
+                    .is_ok_and(|saved| saved == bytes)
+                {
+                    let snapshot = self.commit_revision(
+                        folder,
+                        relative,
+                        bytes,
+                        vec![head.current_revision],
+                        0,
+                    )?;
+                    head.current_revision = snapshot.revision_hash;
+                }
+            }
+            let deletion = deletion_revision(
+                vec![
+                    head.current_revision.clone(),
+                    conflict.remote_revision.clone(),
+                ],
+                &self.device_id,
+            );
+            if !head.is_deleted {
+                self.storage
+                    .save_deletion_recovery(&head, &deletion.revision_hash)?;
+                remove_saved_file(
+                    path,
+                    working
+                        .as_deref()
+                        .ok_or("The working file is unavailable")?,
+                )?;
+            } else {
+                self.storage
+                    .carry_deletion_recovery(&head, &deletion.revision_hash)?;
+            }
+            record_deletion(&self.storage, folder, relative, &deletion)?;
+            deletion
+        } else {
+            let bytes = if choose_remote {
+                let bytes = fs::read(&conflict.staged_payload_path)?;
+                restore_without_overwriting(path, &bytes)?;
+                bytes
+            } else {
+                working.ok_or("The working file is unavailable")?
+            };
+            self.commit_revision(
+                folder,
+                relative,
+                &bytes,
+                vec![head.current_revision, conflict.remote_revision.clone()],
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+            )?
+        };
+        self.storage.resolve_conflict(&conflict.conflict_id)?;
+        let _ = self.event_sender.send(CoreEvent::FileChanged {
+            folder_id: folder.clone(),
+            relative_path: relative.clone(),
+            revision: revision.revision_hash,
+        });
+        let _ = self.event_sender.send(CoreEvent::ConflictResolved {
+            conflict_id: conflict.conflict_id.clone(),
+            action: format!("{:?}", req.action),
+        });
+        Ok(())
+    }
+
     /// Executes user resolution decision (Tier 3).
     pub fn resolve(
         &self,
@@ -486,6 +673,25 @@ impl ConflictEngine {
 
         let local_path = safe_join(Path::new(&folder.local_path), &conflict.relative_path)?;
         let _file_guard = self.lock_file(&conflict.folder_id, &conflict.relative_path);
+        let local_deleted = self
+            .storage
+            .is_deletion_revision(&conflict.local_revision)?;
+        let remote_deleted = self
+            .storage
+            .is_deletion_revision(&conflict.remote_revision)?;
+        if local_deleted || remote_deleted {
+            crate::engine::fs_utils::verify_folder_marker(
+                Path::new(&folder.local_path),
+                &folder.marker_name,
+            )?;
+            if !self.storage.get_conflict(conflict_id)?.is_some_and(|c| {
+                c.parsed_status()
+                    .can_transition_to(crate::state::ConflictStatus::Resolved)
+            }) {
+                return Err("This conflict was already handled".into());
+            }
+            return self.resolve_deletion(&conflict, &local_path, req, remote_deleted);
+        }
 
         match req.action {
             ResolveAction::AcceptLocal | ResolveAction::KeepBoth => {

@@ -69,6 +69,15 @@ pub enum P2PMessage {
         folder_ids: Vec<String>,
     },
     FolderSharesAck,
+    DeletionNotice {
+        folder_id: String,
+        relative_path: String,
+        revision: RevisionNode,
+        ancestors: Vec<RevisionRecord>,
+    },
+    DeletionAck {
+        revision_hash: String,
+    },
     IndexRequest {
         folder_id: String,
     },
@@ -567,7 +576,9 @@ impl P2PManager {
             P2PMessage::RelayHello { .. }
             | P2PMessage::RelayHelloAck
             | P2PMessage::FolderShares { .. }
-            | P2PMessage::FolderSharesAck => Ok(None),
+            | P2PMessage::FolderSharesAck
+            | P2PMessage::DeletionNotice { .. }
+            | P2PMessage::DeletionAck { .. } => Ok(None),
             P2PMessage::ChunkRequest { chunk_hash } => {
                 if let Some(data) = self.sync_engine.storage().get_chunk(&chunk_hash)? {
                     Ok(Some(P2PMessage::ChunkResponse { chunk_hash, data }))
@@ -610,7 +621,7 @@ impl P2PManager {
                 let files = self
                     .sync_engine
                     .storage()
-                    .list_all_files_in_folder(&folder_id, true)?;
+                    .list_files_in_folder(&folder_id)?;
                 let mut revisions = Vec::with_capacity(files.len());
                 let mut chunk_lists = HashMap::new();
                 for file in &files {
@@ -685,11 +696,7 @@ impl P2PManager {
                 is_deleted,
             } => {
                 if let Ok(Some(_)) = self.sync_engine.storage().get_folder(&folder_id) {
-                    if is_deleted {
-                        let _ = self
-                            .sync_engine
-                            .mark_local_deleted(&folder_id, &relative_path);
-                    } else {
+                    if !is_deleted {
                         self.import_revision_history(&revision.parent_hashes, &ancestors)?;
                         let author_id = revision.author_device_id.clone();
                         let _ = self
@@ -1019,11 +1026,17 @@ impl P2PManager {
                 .get_file(folder_id, &file.relative_path)?;
 
             if file.is_deleted {
-                if let Some(lf) = local_file {
-                    if !lf.is_deleted {
-                        let _ = self
-                            .sync_engine
-                            .mark_local_deleted(folder_id, &file.relative_path);
+                if peer_device_id.is_some() && rev_map.contains_key(file.current_revision.as_str())
+                {
+                    let revision =
+                        crate::engine::deletions::legacy_deletion(file.current_revision.clone());
+                    self.import_revision_history(&revision.parent_hashes, revisions)?;
+                    if let Err(error) = self.sync_engine.reconcile_deletion(
+                        folder_id,
+                        &file.relative_path,
+                        &revision,
+                    ) {
+                        tracing::debug!(%error, "Legacy deletion could not be applied");
                     }
                 }
                 continue;
@@ -1133,6 +1146,14 @@ impl P2PManager {
         relative_path: &str,
         revision_hash: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !self
+            .sync_engine
+            .storage()
+            .get_folder(folder_id)?
+            .is_some_and(|folder| !folder.is_paused && folder.parsed_sync_mode().can_send())
+        {
+            return Ok(());
+        }
         let rev_rec = match self.sync_engine.storage().get_revision(revision_hash)? {
             Some(r) => r,
             None => return Ok(()),
@@ -1141,12 +1162,14 @@ impl P2PManager {
             .sync_engine
             .storage()
             .get_revision_chunks(revision_hash)?;
-        let is_deleted = self
+        if !self
             .sync_engine
             .storage()
             .get_file(folder_id, relative_path)?
-            .map(|f| f.is_deleted)
-            .unwrap_or(false);
+            .is_some_and(|file| !file.is_deleted && file.current_revision == revision_hash)
+        {
+            return Ok(());
+        }
 
         let mut parent_hashes = Vec::new();
         if let Some(p1) = &rev_rec.parent_1 {
@@ -1173,7 +1196,7 @@ impl P2PManager {
             relative_path: relative_path.to_string(),
             revision: rev_node,
             chunk_hashes,
-            is_deleted,
+            is_deleted: false,
         };
 
         let direct = self
@@ -1360,6 +1383,45 @@ async fn handle_quic_connection(
             continue;
         }
 
+        if let P2PMessage::DeletionNotice {
+            folder_id,
+            relative_path,
+            revision,
+            ancestors,
+        } = &message
+        {
+            if let Some(peer) = authenticated_peer_id
+                .as_deref()
+                .filter(|_| verified_identity)
+            {
+                let storage = manager.sync_engine.storage();
+                if storage
+                    .get_device(peer)?
+                    .is_some_and(|device| device.is_trusted && !device.is_paused)
+                    && storage
+                        .list_folder_devices(folder_id)?
+                        .iter()
+                        .any(|id| id == peer)
+                {
+                    manager.import_revision_history(&revision.parent_hashes, ancestors)?;
+                    match manager
+                        .sync_engine
+                        .reconcile_deletion(folder_id, relative_path, revision)
+                    {
+                        Ok(()) => {
+                            let reply = P2PMessage::DeletionAck {
+                                revision_hash: revision.revision_hash.clone(),
+                            };
+                            send.write_all(&serde_json::to_vec(&reply)?).await?;
+                        }
+                        Err(error) => tracing::debug!(%error, "Deletion deferred"),
+                    }
+                }
+            }
+            send.finish()?;
+            continue;
+        }
+
         if relayed {
             let Some(peer) = authenticated_peer_id.as_deref() else {
                 continue;
@@ -1411,9 +1473,19 @@ async fn handle_quic_connection(
                     .is_some_and(|folder| !folder.is_paused)
             {
                 if *is_deleted {
-                    let _ = manager
-                        .sync_engine
-                        .mark_local_deleted(folder_id, relative_path);
+                    if verified_identity {
+                        let mut history = ancestors.clone();
+                        history.push(revision.record());
+                        let deletion = crate::engine::deletions::legacy_deletion(
+                            revision.revision_hash.clone(),
+                        );
+                        manager.import_revision_history(&deletion.parent_hashes, &history)?;
+                        let _ = manager.sync_engine.reconcile_deletion(
+                            folder_id,
+                            relative_path,
+                            &deletion,
+                        );
+                    }
                 } else {
                     manager.import_revision_history(&revision.parent_hashes, ancestors)?;
                     let _ = manager

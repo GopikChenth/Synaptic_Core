@@ -3,6 +3,7 @@
 //! Orchestrates Content-Defined Chunking, CAS persistence, Merkle DAG updates,
 //! and continuous filesystem change tracking via `notify`.
 
+pub(crate) mod deletions;
 pub mod fs_utils;
 pub mod ignore;
 pub mod versioning;
@@ -297,7 +298,8 @@ impl SyncEngine {
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
 
-        let existing = self.storage.get_file(folder_id, &rel_clean)?;
+        let existing =
+            self.normalize_deleted_head(self.storage.get_file(folder_id, &rel_clean)?)?;
         if let Some(record) = &existing {
             if record.size == file_size && record.mtime_nanos == mtime_nanos && !record.is_deleted {
                 return Ok(false);
@@ -338,65 +340,6 @@ impl SyncEngine {
         });
 
         Ok(true)
-    }
-
-    /// Records a local deletion as a tombstone.  The revision remains in the
-    /// DAG so a peer can distinguish deletion from a file it has not seen yet.
-    pub fn mark_local_deleted(
-        &self,
-        folder_id: &str,
-        relative_path: &str,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let rel_clean = sanitize_relative_path(relative_path);
-        let _file_guard = self.conflict_engine.lock_file(folder_id, &rel_clean);
-        if rel_clean.is_empty() {
-            return Ok(false);
-        }
-        let changed = self.storage.mark_file_deleted(folder_id, &rel_clean)?;
-        if changed {
-            if let Some(folder) = self.storage.get_folder(folder_id)? {
-                let base_path = PathBuf::from(&folder.local_path);
-                if let Ok(full_path) = safe_join(&base_path, &rel_clean) {
-                    if full_path.exists() && full_path.is_file() {
-                        let _ = fs::remove_file(full_path);
-                    }
-                }
-            }
-            self.publish_file_removal(folder_id, &rel_clean)?;
-        }
-        Ok(changed)
-    }
-
-    fn record_missing_file(
-        &self,
-        folder_id: &str,
-        relative_path: &str,
-        path: &Path,
-    ) -> Result<(), crate::BoxError> {
-        let relative_path = sanitize_relative_path(relative_path);
-        let _file_guard = self.conflict_engine.lock_file(folder_id, &relative_path);
-        if !relative_path.is_empty()
-            && !path.try_exists()?
-            && self.storage.mark_file_deleted(folder_id, &relative_path)?
-        {
-            self.publish_file_removal(folder_id, &relative_path)?;
-        }
-        Ok(())
-    }
-
-    fn publish_file_removal(
-        &self,
-        folder_id: &str,
-        relative_path: &str,
-    ) -> Result<(), crate::BoxError> {
-        if let Some(file) = self.storage.get_file(folder_id, relative_path)? {
-            let _ = self.event_sender.send(CoreEvent::FileChanged {
-                folder_id: folder_id.to_string(),
-                relative_path: relative_path.to_owned(),
-                revision: file.current_revision,
-            });
-        }
-        Ok(())
     }
 
     /// Handles an incoming remote file revision during sync.
@@ -487,7 +430,22 @@ impl SyncEngine {
                 remote_chunk_hashes,
             )?;
 
-            let local_file = self.storage.get_file(folder_id, &rel_clean)?;
+            let mut local_file =
+                self.normalize_deleted_head(self.storage.get_file(folder_id, &rel_clean)?)?;
+            if let Some(head) = &local_file {
+                if head.is_deleted {
+                    if let Some(bytes) = deletions::read_working_file(&local_path)? {
+                        local_file = Some(
+                            self.snapshot_working_file(folder_id, &rel_clean, local_file, &bytes)?,
+                        );
+                    }
+                } else if folder.parsed_sync_mode().can_send() && !local_path.try_exists()? {
+                    // The edit can arrive before the filesystem watcher reports the deletion.
+                    verify_folder_marker(&base_path, &folder.marker_name)?;
+                    self.record_local_deletion(folder_id, &rel_clean, &local_path, false)?;
+                    local_file = self.storage.get_file(folder_id, &rel_clean)?;
+                }
+            }
 
             match local_file {
                 None => {
@@ -555,6 +513,11 @@ impl SyncEngine {
                                 is_deleted: false,
                             })?;
 
+                            self.conflict_engine.close_reconciled_deletion_conflicts(
+                                folder_id,
+                                &rel_clean,
+                                &remote_rev.revision_hash,
+                            )?;
                             let _ = self.event_sender.send(CoreEvent::ItemFinished {
                                 folder_id: folder_id.to_string(),
                                 relative_path: rel_clean.clone(),
@@ -563,6 +526,15 @@ impl SyncEngine {
                             });
                         }
                         LcaResult::Diverged { base_revision } => {
+                            if existing.is_deleted {
+                                self.conflict_engine.stage_deletion_conflict(
+                                    &existing,
+                                    remote_rev,
+                                    base_revision.as_deref(),
+                                    remote_payload,
+                                )?;
+                                return Ok(());
+                            }
                             // Branches diverged: trigger Multi-Strategy Conflict Resolution Pipeline
                             self.conflict_engine.handle_divergence(
                                 folder_id,

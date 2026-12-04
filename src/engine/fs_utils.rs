@@ -146,10 +146,13 @@ pub fn sanitize_relative_path(path_str: &str) -> String {
 pub fn safe_join(folder_root: &Path, relative_path: &str) -> Result<PathBuf, FsSafetyError> {
     let normalized = relative_path.replace('\\', "/");
     let raw = Path::new(&normalized);
-    if raw.is_absolute()
-        || raw
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
+    if raw.has_root()
+        || raw.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Prefix(_) | std::path::Component::ParentDir
+            )
+        })
     {
         return Err(FsSafetyError::IoError(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

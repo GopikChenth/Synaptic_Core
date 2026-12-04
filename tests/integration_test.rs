@@ -2460,38 +2460,29 @@ async fn test_end_to_end_peer_replication_and_deletion_tombstones() {
         "Node A should mark file as deleted tombstone"
     );
 
-    // 6. Node B syncs the deletion tombstone
-    let index_req_2 = P2PMessage::IndexRequest {
-        folder_id: folder_id.into(),
-    };
-    let index_resp_2 = p2p_a
-        .handle_p2p_message(index_req_2, None)
-        .await
+    // Simulate an index from an older peer that still sends deletion flags.
+    // Modern peers exchange acknowledged deletion notices instead.
+    assert_ne!(rec_a_del.current_revision, rec_b.current_revision);
+    let base = storage_a
+        .get_revision(&rec_b.current_revision)
         .unwrap()
         .unwrap();
-
-    match index_resp_2 {
-        P2PMessage::IndexResponse {
-            files,
-            revisions,
-            chunk_lists,
-            ..
-        } => {
-            p2p_b
-                .apply_remote_index(
-                    folder_id,
-                    &files,
-                    &revisions,
-                    &chunk_lists,
-                    None,
-                    Some(&identity_a.device_id),
-                    None,
-                )
-                .await
-                .unwrap();
-        }
-        _ => panic!("Expected IndexResponse for deletion"),
-    }
+    let legacy_tombstone = synapse_core::storage::FileRecord {
+        is_deleted: true,
+        ..rec_b.clone()
+    };
+    p2p_b
+        .apply_remote_index(
+            folder_id,
+            &[legacy_tombstone],
+            &[base],
+            &Default::default(),
+            None,
+            Some(&identity_a.device_id),
+            None,
+        )
+        .await
+        .unwrap();
 
     // 7. Verify deletion propagated to Node B: file removed from disk, tombstone in DB
     assert!(

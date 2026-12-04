@@ -27,7 +27,37 @@ pub struct RevisionNode {
     pub file_size: u64,
 }
 
+pub(crate) const DELETION_MANIFEST: &str = "synapse-deletion-v1";
+
 impl RevisionNode {
+    pub(crate) fn from_record(record: &crate::storage::RevisionRecord) -> Self {
+        Self {
+            revision_hash: record.revision_hash.clone(),
+            parent_hashes: [record.parent_1.clone(), record.parent_2.clone()]
+                .into_iter()
+                .flatten()
+                .collect(),
+            manifest_hash: record.manifest_hash.clone(),
+            author_device_id: record.author_device.clone(),
+            sequence_number: record.sequence_number,
+            mtime_nanos: record.created_at,
+            file_size: record.file_size,
+        }
+    }
+
+    pub(crate) fn record(&self) -> crate::storage::RevisionRecord {
+        crate::storage::RevisionRecord {
+            revision_hash: self.revision_hash.clone(),
+            parent_1: self.parent_hashes.first().cloned(),
+            parent_2: self.parent_hashes.get(1).cloned(),
+            manifest_hash: self.manifest_hash.clone(),
+            author_device: self.author_device_id.clone(),
+            sequence_number: self.sequence_number,
+            file_size: self.file_size,
+            created_at: self.mtime_nanos,
+        }
+    }
+
     /// Computes deterministic BLAKE3 revision hash over parents, manifest, author, and sequence.
     pub fn compute_hash(
         parent_hashes: &[String],
