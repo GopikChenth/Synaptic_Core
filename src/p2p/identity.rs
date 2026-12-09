@@ -4,7 +4,7 @@
 //! canonical Syncthing-compatible formatted Device IDs with Luhn check digits.
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use std::fs;
 use std::path::Path;
 
@@ -60,6 +60,12 @@ impl TlsIdentity {
     }
 }
 
+pub(super) fn generate_signing_key() -> SigningKey {
+    let mut seed = [0; 32];
+    OsRng.fill_bytes(&mut seed);
+    SigningKey::from_bytes(&seed)
+}
+
 impl NodeIdentity {
     /// Loads or creates an Ed25519 node identity keypair.
     pub fn load_or_generate(
@@ -76,7 +82,7 @@ impl NodeIdentity {
             key_bytes.copy_from_slice(&bytes);
             SigningKey::from_bytes(&key_bytes)
         } else {
-            let key = SigningKey::generate(&mut OsRng);
+            let key = generate_signing_key();
             fs::write(&key_path, key.to_bytes())?;
             key
         };

@@ -103,6 +103,10 @@ jobs:
       # musl: fully static Linux binaries that run on any distribution.
       CC_x86_64_unknown_linux_musl: musl-gcc
       CC_aarch64_unknown_linux_musl: musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v4
 
@@ -138,7 +142,12 @@ jobs:
           case "${{ matrix.name }}" in
             linux-*)
               file "${bin}"
-              file "${bin}" | grep -Eq 'static(-pie)? linked' || { echo "::error::not statically linked"; exit 1; } ;;
+              elf="$(readelf --wide --program-headers --dynamic "${bin}")"
+              if grep -Eq '^[[:space:]]*INTERP[[:space:]]|\(NEEDED\)' <<<"${elf}"; then
+                echo "::error::Linux binary has a dynamic interpreter or shared-library dependency"
+                printf '%s\n' "${elf}"
+                exit 1
+              fi ;;
             macos-*)
               lipo -info "${bin}"
               lipo "${bin}" -verify_arch arm64 x86_64 ;;

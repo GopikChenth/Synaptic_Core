@@ -57,7 +57,7 @@ impl RelayJoin {
             device_id,
             public_key,
             timestamp,
-            signature: signature.to_vec(),
+            signature: signature.to_bytes().to_vec(),
             auth_token,
         }
     }
@@ -160,7 +160,7 @@ impl RelayInvitation {
             session_pubkey,
             created_at,
             expires_at,
-            signature: signature.to_vec(),
+            signature: signature.to_bytes().to_vec(),
         }
     }
 
@@ -529,11 +529,11 @@ impl RelaySession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
+    use crate::p2p::identity::generate_signing_key;
 
     #[test]
     fn test_relay_join_creation_and_verification() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let device_id = hex::encode(key.verifying_key().as_bytes());
         let session_id = "sess-12345".to_string();
 
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn test_relay_join_tamper_detection() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let device_id = hex::encode(key.verifying_key().as_bytes());
         let mut join = RelayJoin::new(&key, device_id, "sess-1".into(), None);
 
@@ -566,8 +566,8 @@ mod tests {
 
     #[test]
     fn test_relay_invitation_flow_and_expiry() {
-        let key_a = SigningKey::generate(&mut OsRng);
-        let key_b = SigningKey::generate(&mut OsRng);
+        let key_a = generate_signing_key();
+        let key_b = generate_signing_key();
 
         let dev_a = hex::encode(key_a.verifying_key().as_bytes());
         let dev_b = hex::encode(key_b.verifying_key().as_bytes());
@@ -594,7 +594,7 @@ mod tests {
 
     #[test]
     fn test_relay_invitation_tamper_detection() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let dev = hex::encode(key.verifying_key().as_bytes());
 
         let mut inv = RelayInvitation::new(
@@ -642,7 +642,7 @@ mod tests {
 
     #[test]
     fn test_relay_message_serialization_roundtrip() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let dev = hex::encode(key.verifying_key().as_bytes());
         let join = RelayJoin::new(&key, dev, "sess-01".into(), None);
         let msg = RelayMessage::Join(join);
@@ -752,7 +752,7 @@ mod tests {
 
     #[test]
     fn test_relay_join_exhaustive_tamper() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let device_id = hex::encode(key.verifying_key().as_bytes());
 
         // Tamper device_id
@@ -791,7 +791,7 @@ mod tests {
         assert!(!join_short_pk.verify().unwrap());
 
         // Different public key
-        let key2 = SigningKey::generate(&mut OsRng);
+        let key2 = generate_signing_key();
         let mut join_diff_pk = RelayJoin::new(&key, device_id.clone(), "s1".into(), None);
         join_diff_pk.public_key = hex::encode(key2.verifying_key().as_bytes());
         assert!(!join_diff_pk.verify().unwrap());
@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn test_relay_join_auth_token_options() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let device_id = hex::encode(key.verifying_key().as_bytes());
 
         let join_none = RelayJoin::new(&key, device_id.clone(), "s-none".into(), None);
@@ -822,7 +822,7 @@ mod tests {
 
     #[test]
     fn test_relay_invitation_exhaustive_tamper() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let dev_a = hex::encode(key.verifying_key().as_bytes());
         let dev_b = "target_peer_id".to_string();
 
@@ -895,7 +895,7 @@ mod tests {
 
     #[test]
     fn test_relay_invitation_expiry_boundaries() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let dev = hex::encode(key.verifying_key().as_bytes());
 
         let inv = RelayInvitation::new(
@@ -986,7 +986,7 @@ mod tests {
 
     #[test]
     fn test_relay_message_all_variants_roundtrip() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let dev = hex::encode(key.verifying_key().as_bytes());
 
         let join = RelayJoin::new(&key, dev.clone(), "sess-01".into(), Some("tok".into()));
@@ -1062,7 +1062,7 @@ mod tests {
 
     #[test]
     fn test_relay_message_session_id_accessor() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let dev = hex::encode(key.verifying_key().as_bytes());
 
         let join = RelayJoin::new(&key, dev.clone(), "s-join".into(), None);

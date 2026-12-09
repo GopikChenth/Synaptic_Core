@@ -59,7 +59,7 @@ impl StorageEngine {
             Ok(FileRecord {
                 folder_id: row.get(0)?,
                 relative_path: row.get(1)?,
-                size: row.get(2)?,
+                size: row.get::<_, i64>(2)? as u64,
                 mtime_nanos: row.get(3)?,
                 current_revision: row.get(4)?,
                 is_deleted: true,

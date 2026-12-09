@@ -31,7 +31,7 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
 
 # Storage & Database (bundled SQLite for 100% self-contained cross-platform binary)
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 # Hashing & Chunking
 blake3 = "1.5"
@@ -39,7 +39,7 @@ fastcdc = "5.0"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 
 # Text Diffing & Semantic Merging
 similar = { version = "2.6", features = ["text"] }
@@ -52,7 +52,7 @@ notify = "6.1"
 filetime = "0.2"
 
 # Cryptography & Identities
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ed25519-dalek = "3.0"
 rand = "0.8"
 hex = "0.4"
 uuid = { version = "1.10", features = ["v4", "serde"] }
