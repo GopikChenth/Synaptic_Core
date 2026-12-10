@@ -7,47 +7,46 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Rust: 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![FastCDC: v2020](https://img.shields.io/badge/Chunking-FastCDC%20v2020-00E5FF.svg?style=flat-square)](https://ieeexplore.ieee.org/document/9055082)
-[![Hashing: BLAKE3](https://img.shields.io/badge/Hasher-BLAKE3%20(~7GB%2Fs)-00E676.svg?style=flat-square)](https://github.com/BLAKE3-team/BLAKE3)
+[![Hashing: BLAKE3](https://img.shields.io/badge/Hasher-BLAKE3-00E676.svg?style=flat-square)](https://github.com/BLAKE3-team/BLAKE3)
 [![Transport: QUIC](https://img.shields.io/badge/Transport-Quinn%20QUIC%20(TLS%201.3)-8B5CF6.svg?style=flat-square)](https://github.com/quinn-rs/quinn)
-[![Android: libsynapse.so](https://img.shields.io/badge/Android-libsynapse.so%20(W%5EX%20Bypass)-3DDC84.svg?style=flat-square&logo=android)](docs/android.md)
-[![Binary Size](https://img.shields.io/badge/Binary%20Size-~9%20MB%20stripped-F59E0B.svg?style=flat-square)](#building--cross-compilation)
+[![Android engine](https://img.shields.io/badge/Android-native%20engine-3DDC84.svg?style=flat-square&logo=android)](docs/android.md)
 
 </div>
 
 ---
 
-## Executive Summary & Vision
+# Synaptic Core
 
-**Synapse Core** is an embedded, peer-to-peer (P2P) continuous file synchronization and semantic conflict resolution engine. It is designed to act as the unified native backend for the Synapse ecosystem across **Desktop (Linux, macOS, Windows)**, **Mobile (Android)**, and **Web**.
+Synaptic Core is the standalone Rust file synchronization engine behind the [Synapse app](https://github.com/GopikChenth/Synapse). It indexes folders, exchanges revisions with approved peers over authenticated QUIC, and exposes a REST and WebSocket API for the app and CLI. It runs as a native daemon on Windows, Linux, macOS, and Android. The web client connects to the daemon over its API.
 
-Existing sync systems like **Syncthing** rely on opaque, fixed-size binary blocks (up to 16 MiB) and destructive file-renaming policies (`.sync-conflict-*`), which litter user directories, break internal wiki links, and cause silent build corruptions. Meanwhile, **CRDTs** suffer from massive operation-log bloat and syntactic corruption when applied blindly to raw filesystem files.
+## Quickstart
 
-Synapse Core resolves these limitations through three foundational pillars:
+Download a platform archive from [Synaptic Core Releases](https://github.com/GopikChenth/Synaptic_Core/releases) or build from this checkout with Rust 1.89 or newer and a native C toolchain for bundled SQLite.
 
-1. **Non-Polluting Virtual Quarantine**: Conflicting edits never touch or rename the user's local working copy. Conflicting incoming versions are safely isolated in an internal virtual staging cache (`.synapse/quarantine/<conflict_id>.<ext>`) until reconciled.
-2. **True 3-Way Semantic Merging**: By maintaining a lightweight revision **Merkle DAG** (ancestor tree), the engine identifies the **Lowest Common Ancestor (LCA)** to automatically merge non-overlapping edits in plain text, Markdown, CSV, JSON, and source code.
-3. **Unified Single-Binary Architecture**: A single Rust codebase compiles into both a standalone executable daemon for PC and an executable shared library (`libsynapse.so`) for Android, sharing 100% of synchronization and conflict resolution logic.
+```bash
+cargo build --locked --release --bin synapse-core
+cargo test --locked --all-targets
+```
 
----
+The daemon binary is `target/release/synapse-core`, with an `.exe` extension on Windows. To start it and check its API from a separate terminal on Linux or macOS:
 
-## Architectural Comparison
+```bash
+./target/release/synapse-core --home "$HOME/.synapse" run
+# In a second terminal
+./target/release/synapse-core --home "$HOME/.synapse" status
+```
 
-| Dimension | Syncthing | File-Level CRDTs (Automerge / Yjs) | Synapse Core |
-|---|---|---|---|
-| **Conflict Strategy** | Renames files to `.sync-conflict-*` | Interweaves lines (causes syntax errors) | **3-Tier Pipeline** (Auto-Merge $\to$ Quarantine $\to$ Visual Diff) |
-| **Filesystem Safety** | Destructive clutter on user disk | Not native to disk (requires custom formats) | **Zero Pollution** (Local copy is never renamed or overwritten) |
-| **Chunking Engine** | Fixed-offset blocks (up to 16 MiB) | N/A (Operation logs / character ops) | **FastCDC v2020** (64 KiB min, 512 KiB avg, 2048 KiB max) |
-| **1-Byte Shift Penalty** | **Total block invalidation** (re-transfers 16MB) | Operation log append overhead | **Zero downstream shift** (Gear hash re-synchronizes cut points) |
-| **Cryptographic Hasher** | SHA-256 (~400 MB/s) | Custom hash chains | **BLAKE3** (~4–7 GB/s tree hashing per core) |
-| **Mobile Memory (RAM)** | 80–150 MB (risks Android LMK eviction) | 100–300 MB (holds full causal graph in RAM) | **~15–25 MB idle** (lightweight streaming buffers) |
-| **Network Transport** | TCP + TLS (drops on Wi-Fi $\leftrightarrow$ 5G handoff) | WebSockets / WebRTC | **Quinn QUIC (UDP)** with seamless Connection Migration |
-| **Android Integration** | Separate wrapper codebase | Heavy JS/Wasm runtime | **Same native binary** (`libsynapse.so` nativeLibraryDir bypass) |
+On Windows, use `.\target\release\synapse-core.exe` and pass a Windows directory to `--home`. Use the same home for CLI commands. The API defaults to `127.0.0.1:9090`, QUIC to UDP `9190`, and LAN discovery to UDP `21027`. Use `--help` or `devices --help` for CLI options. Run `bash scripts/demo-test.sh` for a conflict demonstration.
 
----
+## Deletion and recovery
+
+- Deletions are revisions with ancestry. Pending deletions survive restarts and retry when paired devices reconnect until the receiver acknowledges them.
+- If one device deletes a file while another edits it, the engine records a Quarantine conflict. The user can keep the edited file or accept the deletion.
+- When a deletion applies to an unchanged file, the receiving engine retains a recovery revision in its private block store. Undo restores the file at its original path if the path is available. The restore is a new revision, so replaying the old deletion leaves the restored file in place.
 
 ## Multi-Strategy Conflict Resolution Pipeline
 
-When two devices edit a file concurrently, Synapse Core traces parent pointers in the Merkle Revision DAG using Breadth-First Search (BFS) to find the Lowest Common Ancestor ($R_{\text{base}}$). Divergence is handled through a deterministic 3-tier pipeline:
+When two devices edit a file concurrently, the engine uses the revision DAG to find a common ancestor. With the default three-way merge policy, the engine tries a line-level merge and sends unresolved conflicts to Quarantine.
 
 <div align="center">
   <img src="assets/readme/conflict-pipeline.svg" alt="Synapse Core Conflict Resolution Pipeline" width="100%"/>
@@ -58,12 +57,11 @@ For plain text, Markdown, CSV, JSON, and source code files:
 * Compares lines from $R_{\text{base}}$, $R_{\text{local}}$, and $R_{\text{remote}}$ using a line-level diff3 algorithm.
 * If changes occurred in separate sections of the file, synthesizes the merged output automatically.
 * Writes the merged file atomically to disk, creates a 2-parent merge revision node, and broadcasts the resolved state to all peers.
-* **Result:** 0 prompts, 0 filesystem clutter, zero human intervention needed.
 
 ### Tier 2: Zero-Pollution Virtual Quarantine
-Triggered when changes overlap on the same lines or when conflicting files are binary (images, videos, SQLite, PDFs, archives):
+Triggered when changes overlap, the common base is unavailable, or the conflicting versions are binary:
 * **Disk Integrity:** The user's local working copy is **never renamed** and **never overwritten**.
-* **Quarantine Staging:** The incoming remote payload is assembled into an internal virtual staging folder: `.synapse/quarantine/<conflict_id>.<ext>`.
+* **Quarantine Staging:** The incoming remote payload is assembled into an internal virtual staging folder: `<home>/quarantine/<conflict_id>.<ext>`.
 * **Database Registration:** Logged in the SQLite `quarantine_conflicts` table.
 * **UI Signal:** Pushes a `CONFLICT_DETECTED` event over WebSocket to connected client interfaces.
 
@@ -71,8 +69,8 @@ Triggered when changes overlap on the same lines or when conflicting files are b
 The user inspects side-by-side diff hunks in the Synapse UI and chooses an explicit action:
 * `ACCEPT_LOCAL`: Discards the quarantined entry and keeps the local working file.
 * `ACCEPT_REMOTE`: Replaces the local file with the quarantined payload atomically.
-* `CUSTOM_MERGE`: Submits user-edited text from the UI merge editor, writing it atomically to disk and committing a 2-parent merge revision.
-* `KEEP_BOTH`: Saves the remote copy alongside with an explicit non-destructive sidecar name (e.g., `file.conflict-<id>.ext`).
+* `CUSTOM_MERGE` via API or CLI writes supplied text and commits a two-parent merge revision.
+* `KEEP_BOTH` keeps the local working file and retains the remote version in Quarantine.
 
 ---
 
@@ -101,8 +99,7 @@ The user inspects side-by-side diff hunks in the Synapse UI and chooses an expli
 ## Local Control Plane API
 
 The daemon exposes a REST + WebSocket API on `127.0.0.1:9090` (change with `--addr` / `--port`;
-`--port 0` picks a free port and publishes it in `<home>/runtime.json`). All endpoints are
-CORS-enabled. If the daemon was started with `--token` / `SYNAPSE_TOKEN`, send
+`--port 0` picks a free port and publishes it in `<home>/runtime.json`). The CORS policy allows localhost origins. If the daemon was started with `--token` / `SYNAPSE_TOKEN`, send
 `Authorization: Bearer <token>`.
 
 Base path: `http://127.0.0.1:9090/api/v1`. Most endpoints are also served under
@@ -115,6 +112,7 @@ Syncthing-style `/rest/...` paths for drop-in client compatibility.
 | **Devices** | `GET, POST /devices` · `GET, DELETE /devices/:id` · `POST /devices/:id/{pause,resume}` |
 | **Pairing & invitations** | `GET /cluster/pending/devices` · `POST /cluster/pending/devices/:id/{accept,reject}` · `GET /cluster/pending/folders` · `POST /cluster/pending/folders/:id/{accept,reject}` · `/cluster/rejected/{devices,folders}[/:id]` |
 | **Conflicts** | `GET /conflicts` · `GET /conflicts/:id` · `GET /conflicts/:id/{base,local,remote,diff}` · `POST /conflicts/:id/{resolve,ignore,reopen}` |
+| **Deletion recovery** | `GET /recoveries` · `POST /recoveries/:id/undo` |
 | **Events** | `WS /events` |
 
 ### Example: register a folder
@@ -189,9 +187,7 @@ Build the stripped, standalone executable:
   ```
 
 ### Android (`libsynapse.so`)
-Since Android 10, apps may only execute files the installer extracted into
-`nativeLibraryDir` (SELinux W^X). The engine is therefore shipped as
-`jniLibs/<abi>/libsynapse.so`. The app spawns it and talks to its HTTP API.
+Android packages bundle a native executable as `jniLibs/<abi>/libsynapse.so`. The Android installer extracts it into `nativeLibraryDir`, where the app launches it as a subprocess and connects to its HTTP API.
 
 ```bash
 export ANDROID_NDK_HOME=/path/to/ndk/27.2.12479018   # NDK r27c+
@@ -216,48 +212,12 @@ machines. Their states, transitions and actions are served at
 **[docs/state-machines.md](docs/state-machines.md)**.
 
 ### Release pipeline
-Every push builds and tests the engine for Linux (static musl, x86_64 + arm64), Windows
-x64, macOS universal, and Android (arm64-v8a, armeabi-v7a, x86_64). Each binary has its
-HTTP API exercised on its own platform, including Android emulators, before release.
-Releasing is one click: **Actions → Prepare Release → version**. It bumps and tags the
-version, and the pipeline then publishes a GitHub Release with archives, `SHA256SUMS.txt`,
+The release workflow builds Linux x86_64 and ARM64, Windows x64, macOS universal, and Android for arm64-v8a, armeabi-v7a, and x86_64. It runs desktop API smoke tests, checks Android ELF binaries, and runs the x86_64 Android engine on emulators.
+
+Use **Actions > Prepare Release** to bump and tag a version. Once the tag workflow passes, it publishes a GitHub Release with archives, `SHA256SUMS.txt`,
 a machine-readable `manifest.json` for your app, and build-provenance attestations.
 Pushing a `vX.Y.Z` tag yourself works too.
 Details: **[docs/release-pipeline.md](docs/release-pipeline.md)**.
-
----
-
-## Quickstart & Verification
-
-### 1. Run the Automated Live Demo
-Verify the entire engine, REST API, watcher, and conflict resolution in a single automated test run:
-```bash
-./scripts/demo-test.sh
-```
-
-### 2. Run the Test Suite
-Requires Rust 1.89 or newer.
-```bash
-cargo test
-```
-
-### 3. Start the Daemon Manually
-```bash
-# Launch daemon on default ports (API :9090, QUIC :9190, Discovery :21027)
-./bin/synapse-core -H ~/.synapse -p 9090 run
-
-# Or query running daemon status from terminal:
-./bin/synapse-core status
-
-# Register a folder via CLI:
-./bin/synapse-core folders add -i notes_vault -p ~/Notes --policy THREE_WAY_AUTO
-
-# Pair devices: print this device's ID, add a peer, approve incoming requests
-./bin/synapse-core devices id
-./bin/synapse-core devices add -i <DEVICE-ID> -n "Laptop"
-./bin/synapse-core devices pending
-./bin/synapse-core devices accept -i <DEVICE-ID>
-```
 
 ---
 
