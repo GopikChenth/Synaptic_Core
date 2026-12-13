@@ -208,6 +208,7 @@ impl ApiServer {
     }
 
     pub fn with_pairing(mut self, manager: Arc<P2PManager>) -> Self {
+        self.state.watchers = manager.watchers.clone();
         self.state.pairing = Some(manager);
         self
     }

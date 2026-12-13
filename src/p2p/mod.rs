@@ -65,9 +65,7 @@ pub enum P2PMessage {
         signature: String,
     },
     RelayHelloAck,
-    FolderShares {
-        folder_ids: Vec<String>,
-    },
+    FolderShares(crate::storage::FolderSnapshot),
     FolderSharesAck,
     DeletionNotice {
         folder_id: String,
@@ -155,6 +153,7 @@ pub struct P2PManager {
     event_sender: broadcast::Sender<CoreEvent>,
     discovery_port: Arc<AtomicU16>,
     pairings: Arc<Mutex<pairing::Pairings>>,
+    pub(crate) watchers: Arc<std::sync::Mutex<HashMap<String, notify::RecommendedWatcher>>>,
     relay_endpoint: Arc<Mutex<Option<Endpoint>>>,
     relay_peers: Arc<Mutex<HashMap<String, (SocketAddr, std::time::Instant)>>>,
 }
@@ -194,6 +193,7 @@ impl P2PManager {
             event_sender,
             discovery_port: Arc::new(AtomicU16::new(0)),
             pairings: Arc::new(Mutex::new(pairing::Pairings::default())),
+            watchers: Arc::default(),
             relay_endpoint: Arc::default(),
             relay_peers: Arc::default(),
         }
@@ -584,7 +584,7 @@ impl P2PManager {
             }
             P2PMessage::RelayHello { .. }
             | P2PMessage::RelayHelloAck
-            | P2PMessage::FolderShares { .. }
+            | P2PMessage::FolderShares(_)
             | P2PMessage::FolderSharesAck
             | P2PMessage::DeletionNotice { .. }
             | P2PMessage::DeletionAck { .. } => Ok(None),
@@ -1385,12 +1385,17 @@ async fn handle_quic_connection(
             continue;
         }
 
-        if let P2PMessage::FolderShares { folder_ids } = &message {
+        if let P2PMessage::FolderShares(snapshot) = &message {
             if verified_identity {
                 if let Some(peer) = authenticated_peer_id.as_deref() {
-                    manager.receive_folder_offers(peer, folder_ids)?;
-                    send.write_all(&serde_json::to_vec(&P2PMessage::FolderSharesAck)?)
-                        .await?;
+                    manager.receive_folder_offers(peer, snapshot)?;
+                    // Answer over the same connection even when we cannot dial back.
+                    let reply = if snapshot.exchange {
+                        manager.share_message(peer)?
+                    } else {
+                        P2PMessage::FolderSharesAck
+                    };
+                    send.write_all(&serde_json::to_vec(&reply)?).await?;
                 }
             }
             send.finish()?;

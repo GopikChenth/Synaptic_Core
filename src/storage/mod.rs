@@ -14,6 +14,19 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FolderSnapshot {
+    pub folder_ids: Vec<String>,
+    #[serde(default)]
+    pub invitations: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub declined: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub accepted: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub exchange: bool,
+}
+
 /// Folder synchronization configuration and policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderRecord {
@@ -491,6 +504,18 @@ impl StorageEngine {
                 FOREIGN KEY (folder_id, device_id) REFERENCES folder_devices(folder_id, device_id) ON DELETE CASCADE
             );
 
+            -- Only newly created shares can roll back a registration on decline.
+            CREATE TABLE IF NOT EXISTS outgoing_invitations (
+                folder_id TEXT NOT NULL, device_id TEXT NOT NULL, invitation TEXT NOT NULL,
+                PRIMARY KEY (folder_id, device_id),
+                FOREIGN KEY (folder_id, device_id) REFERENCES folder_devices(folder_id, device_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS received_invitations (
+                folder_id TEXT NOT NULL, device_id TEXT NOT NULL, invitation TEXT NOT NULL,
+                declined INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (folder_id, device_id)
+            );
+
             -- Pending incoming folder invitations
             CREATE TABLE IF NOT EXISTS pending_folders (
                 folder_id TEXT NOT NULL,
@@ -622,6 +647,12 @@ impl StorageEngine {
     ) -> SqlResult<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        let new_share = shares.is_some()
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE folder_id = ?1)",
+                [&folder.folder_id],
+                |r| r.get::<_, bool>(0),
+            )?;
         tx.execute(
             "INSERT INTO folders (
                 folder_id, local_path, conflict_policy, is_paused,
@@ -662,11 +693,17 @@ impl StorageEngine {
                 )?;
             }
             for device in shares {
-                tx.execute(
+                let inserted = tx.execute(
                     "INSERT OR IGNORE INTO folder_devices (folder_id, device_id)
                      SELECT ?1, device_id FROM devices WHERE device_id = ?2 AND is_trusted = 1",
                     params![folder.folder_id, device],
                 )?;
+                if new_share && inserted == 1 {
+                    tx.execute(
+                        "INSERT INTO outgoing_invitations VALUES (?1, ?2, ?3)",
+                        params![folder.folder_id, device, uuid::Uuid::new_v4().to_string()],
+                    )?;
+                }
             }
         }
         tx.commit()
@@ -755,17 +792,38 @@ impl StorageEngine {
         tx.commit()
     }
 
-    pub(crate) fn list_outgoing_folder_shares(&self) -> SqlResult<Vec<(String, String)>> {
+    pub(crate) fn folder_snapshot(&self, peer: &str) -> SqlResult<FolderSnapshot> {
         let conn = self.conn.lock().unwrap();
+        let mut snapshot = FolderSnapshot::default();
         let mut stmt = conn.prepare(
-            "SELECT share.folder_id, share.device_id FROM folder_devices share
-             WHERE NOT EXISTS (
-                SELECT 1 FROM incoming_folder_shares incoming
-                WHERE incoming.folder_id = share.folder_id AND incoming.device_id = share.device_id
-             )",
+            "SELECT s.folder_id, o.invitation FROM folder_devices s
+             LEFT JOIN outgoing_invitations o USING(folder_id, device_id)
+             LEFT JOIN incoming_folder_shares i USING(folder_id, device_id)
+             WHERE s.device_id = ?1 AND i.folder_id IS NULL",
         )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        rows.collect()
+        let mut rows = stmt.query([peer])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if let Some(invitation) = row.get(1)? {
+                snapshot.invitations.insert(id.clone(), invitation);
+            }
+            snapshot.folder_ids.push(id);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT folder_id, invitation FROM received_invitations
+             WHERE device_id = ?1 AND declined = 1",
+        )?;
+        snapshot.declined = stmt
+            .query_map([peer], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<SqlResult<_>>()?;
+        let mut stmt = conn.prepare(
+            "SELECT folder_id, invitation FROM received_invitations
+             JOIN incoming_folder_shares USING(folder_id, device_id) WHERE device_id = ?1",
+        )?;
+        snapshot.accepted = stmt
+            .query_map([peer], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<SqlResult<_>>()?;
+        Ok(snapshot)
     }
 
     // =========================================================================
@@ -1399,10 +1457,37 @@ impl StorageEngine {
     pub(crate) fn replace_pending_folder_offers(
         &self,
         device_id: &str,
-        ids: &[String],
-    ) -> SqlResult<()> {
+        snapshot: &FolderSnapshot,
+    ) -> SqlResult<Vec<String>> {
+        let ids = &snapshot.folder_ids;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        let mut removed = Vec::new();
+        for (id, invitation) in &snapshot.accepted {
+            tx.execute(
+                "DELETE FROM outgoing_invitations WHERE folder_id=?1 AND device_id=?2 AND invitation=?3",
+                params![id, device_id, invitation],
+            )?;
+        }
+        // Only the invited peer can decline this exact generation. A delayed
+        // response must never remove a later folder registered under the same ID.
+        for (id, invitation) in &snapshot.declined {
+            let changed = tx.execute(
+                "DELETE FROM folder_devices WHERE folder_id=?1 AND device_id=?2
+                 AND EXISTS (SELECT 1 FROM outgoing_invitations
+                    WHERE folder_id=?1 AND device_id=?2 AND invitation=?3)",
+                params![id, device_id, invitation],
+            )?;
+            if changed == 1
+                && tx.execute(
+                    "DELETE FROM folders WHERE folder_id=?1 AND NOT EXISTS
+                 (SELECT 1 FROM folder_devices WHERE folder_id=?1)",
+                    [id],
+                )? == 1
+            {
+                removed.push(id.clone());
+            }
+        }
         let pending = {
             let mut stmt =
                 tx.prepare("SELECT folder_id FROM pending_folders WHERE device_id = ?1")?;
@@ -1416,7 +1501,38 @@ impl StorageEngine {
             )?;
         }
         let now = chrono::Utc::now().timestamp_millis();
+        // A withdrawal ends delivery of a saved decline. Keep the rejection
+        // history until an explicitly new invitation supersedes it.
+        let received = {
+            let mut stmt =
+                tx.prepare("SELECT folder_id FROM received_invitations WHERE device_id=?1")?;
+            let rows = stmt.query_map([device_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<SqlResult<Vec<_>>>()?
+        };
+        for id in received
+            .iter()
+            .filter(|id| !snapshot.invitations.contains_key(*id))
+        {
+            tx.execute(
+                "DELETE FROM received_invitations WHERE folder_id=?1 AND device_id=?2",
+                params![id, device_id],
+            )?;
+        }
         for id in ids {
+            if let Some(invitation) = snapshot.invitations.get(id) {
+                let fresh = tx.execute(
+                    "INSERT INTO received_invitations(folder_id, device_id, invitation)
+                     VALUES (?1, ?2, ?3) ON CONFLICT(folder_id, device_id) DO UPDATE
+                     SET invitation=excluded.invitation, declined=0 WHERE invitation<>excluded.invitation",
+                    params![id, device_id, invitation],
+                )?;
+                if fresh == 1 {
+                    tx.execute(
+                        "DELETE FROM rejected_folders WHERE folder_id=?1 AND device_id=?2",
+                        params![id, device_id],
+                    )?;
+                }
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO pending_folders (folder_id, device_id, folder_label, offered_at)
                  SELECT ?1, ?2, ?1, ?3
@@ -1425,7 +1541,8 @@ impl StorageEngine {
                 params![id, device_id, now],
             )?;
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn list_pending_folders(&self) -> SqlResult<Vec<PendingFolderRecord>> {
@@ -1491,7 +1608,8 @@ impl StorageEngine {
 
     /// Rejects an offer and remembers the rejection.
     pub fn reject_pending_folder(&self, folder_id: &str, device_id: &str) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap();
+        let conn = guard.transaction()?;
         conn.execute(
             "INSERT INTO rejected_folders (folder_id, device_id, folder_label, rejected_at)
              SELECT folder_id, device_id, folder_label, ?3 FROM pending_folders
@@ -1500,10 +1618,15 @@ impl StorageEngine {
             params![folder_id, device_id, chrono::Utc::now().timestamp_millis()],
         )?;
         conn.execute(
+            "UPDATE received_invitations SET declined=1 WHERE folder_id=?1 AND device_id=?2
+             AND EXISTS (SELECT 1 FROM pending_folders WHERE folder_id=?1 AND device_id=?2)",
+            params![folder_id, device_id],
+        )?;
+        conn.execute(
             "DELETE FROM pending_folders WHERE folder_id = ?1 AND device_id = ?2",
             params![folder_id, device_id],
         )?;
-        Ok(())
+        conn.commit()
     }
 
     pub fn list_rejected_folders(&self) -> SqlResult<Vec<RejectedFolderRecord>> {
@@ -1526,6 +1649,10 @@ impl StorageEngine {
     /// Forgets a rejected offer so the device can offer the folder again.
     pub fn forget_rejected_folder(&self, folder_id: &str, device_id: &str) -> SqlResult<bool> {
         let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE received_invitations SET declined=0 WHERE folder_id=?1 AND device_id=?2",
+            params![folder_id, device_id],
+        )?;
         let n = conn.execute(
             "DELETE FROM rejected_folders WHERE folder_id = ?1 AND device_id = ?2",
             params![folder_id, device_id],
@@ -2673,6 +2800,72 @@ mod tests {
         assert!(bad.is_err(), "database rejects unknown statuses");
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invitation_decisions_are_peer_and_generation_specific() {
+        let dir = std::env::temp_dir().join(format!("invite-{}", uuid::Uuid::new_v4()));
+        let db = StorageEngine::new(&dir).unwrap();
+        for peer in ["P", "Q"] {
+            db.add_device(&DeviceRecord {
+                device_id: peer.into(),
+                name: peer.into(),
+                addresses: vec![],
+                is_paused: false,
+                is_trusted: true,
+                introducer: false,
+                cert_name: None,
+                created_at: 1,
+            })
+            .unwrap();
+        }
+        let folder = FolderRecord::new("docs", "original");
+        db.save_folder(&folder, Some(&["P".into(), "Q".into()]))
+            .unwrap();
+        let p = db.folder_snapshot("P").unwrap().invitations;
+        let q = db.folder_snapshot("Q").unwrap().invitations;
+        let decline = FolderSnapshot {
+            declined: p,
+            ..Default::default()
+        };
+        db.replace_pending_folder_offers("Q", &decline).unwrap();
+        assert_eq!(db.list_folder_devices("docs").unwrap().len(), 2);
+        db.replace_pending_folder_offers("P", &decline).unwrap();
+        assert_eq!(db.list_folder_devices("docs").unwrap(), ["Q"]);
+        let accept = FolderSnapshot {
+            accepted: q.clone(),
+            ..Default::default()
+        };
+        db.replace_pending_folder_offers("Q", &accept).unwrap();
+        db.replace_pending_folder_offers(
+            "Q",
+            &FolderSnapshot {
+                declined: q,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.list_folder_devices("docs").unwrap(), ["Q"]);
+        db.delete_folder("docs").unwrap();
+        db.save_folder(&folder, Some(&["P".into()])).unwrap();
+        db.replace_pending_folder_offers("P", &decline).unwrap();
+        assert!(db.get_folder("docs").unwrap().is_some());
+        let retry = db.folder_snapshot("P").unwrap().invitations;
+        let removed = db
+            .replace_pending_folder_offers(
+                "P",
+                &FolderSnapshot {
+                    declined: retry,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(removed, ["docs"]);
+        db.add_folder(&folder).unwrap();
+        db.save_folder(&folder, Some(&["P".into()])).unwrap();
+        assert!(db.folder_snapshot("P").unwrap().invitations.is_empty());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -45,8 +45,6 @@ impl P2PManager {
     async fn announce_folder_offers(&self) -> Result<(), BoxError> {
         let storage = self.sync_engine.storage();
         let devices = storage.list_devices()?;
-        let shares = storage.list_outgoing_folder_shares()?;
-        let share_index = &shares;
 
         stream::iter(
             devices
@@ -57,19 +55,26 @@ impl P2PManager {
             let Some(address) = self.folder_peer_route(&device.device_id).await else {
                 return;
             };
-            let folder_ids = share_index
-                .iter()
-                .filter(|(_, peer)| peer == &device.device_id)
-                .map(|(id, _)| id.clone())
-                .collect();
-            let _ = tokio::time::timeout(Duration::from_secs(12), async {
+            let result = tokio::time::timeout(Duration::from_secs(12), async {
                 let (_endpoint, conn) = self.connect_peer(&device.device_id, address, true).await?;
-                Self::send_on_connection(&conn, &P2PMessage::FolderShares { folder_ids }).await?;
+                let message = self.share_message(&device.device_id)?;
+                match Self::send_on_connection(&conn, &message).await? {
+                    Some(P2PMessage::FolderShares(snapshot)) => {
+                        self.receive_folder_offers(&device.device_id, &snapshot)?;
+                    }
+                    Some(P2PMessage::FolderSharesAck) => {} // older peer
+                    _ => return Err("Missing folder share acknowledgement".into()),
+                }
                 self.replay_deletions(&conn, &device.device_id).await?;
                 conn.close(0u32.into(), b"folder updates sent");
                 Ok::<(), BoxError>(())
             })
             .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::debug!(%error, "Folder exchange failed"),
+                Err(_) => tracing::debug!("Folder exchange timed out"),
+            }
         })
         .await;
         Ok(())
@@ -104,7 +109,18 @@ impl P2PManager {
         Ok(())
     }
 
-    pub(super) fn receive_folder_offers(&self, peer: &str, ids: &[String]) -> Result<(), BoxError> {
+    pub(super) fn share_message(&self, peer: &str) -> Result<P2PMessage, BoxError> {
+        let mut snapshot = self.sync_engine.storage().folder_snapshot(peer)?;
+        snapshot.exchange = true;
+        Ok(P2PMessage::FolderShares(snapshot))
+    }
+
+    pub(super) fn receive_folder_offers(
+        &self,
+        peer: &str,
+        snapshot: &crate::storage::FolderSnapshot,
+    ) -> Result<(), BoxError> {
+        let ids = &snapshot.folder_ids;
         let storage = self.sync_engine.storage();
         if !storage
             .get_device(peer)?
@@ -118,7 +134,10 @@ impl P2PManager {
         {
             return Err("Invalid folder ID in offer".into());
         }
-        storage.replace_pending_folder_offers(peer, ids)?;
+        for id in storage.replace_pending_folder_offers(peer, snapshot)? {
+            self.watchers.lock().unwrap().remove(&id);
+            self.sync_engine.forget_folder_state(&id);
+        }
         Ok(())
     }
 
