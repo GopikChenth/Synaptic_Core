@@ -1816,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "synapse-core"
-version = "1.0.1-rc.1"
+version = "1.0.1-rc.2"
 dependencies = [
  "axum",
  "blake3",

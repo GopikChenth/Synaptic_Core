@@ -166,8 +166,15 @@ async fn test_relay_pairing() -> [PathBuf; 2] {
     .expect("relay-only paired devices stayed offline");
 
     let a_folder = a.home.join("share");
-    let b_folder = b.home.join("share");
     std::fs::create_dir(&a_folder).unwrap();
+    // Exercise watchers whose event paths differ from the configured alias.
+    #[cfg(unix)]
+    let a_folder = {
+        let alias = a.home.join("share-link");
+        std::os::unix::fs::symlink(&a_folder, &alias).unwrap();
+        alias
+    };
+    let b_folder = b.home.join("share");
     let shared_file = a_folder.join("before-accept.txt");
     std::fs::write(&shared_file, b"already on the sender").unwrap();
     client
@@ -337,18 +344,27 @@ mobile edit
 separator
 mobile edit
 ";
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while std::fs::read(b_folder.join(merge_name)).ok().as_deref() != Some(merged) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("peer did not merge non-overlapping edits with unseen intermediate revisions");
     {
+        // The atomic rename is visible before the new head is committed in SQLite.
+        // Require both peers to converge on the merged payload and its two parents.
         let db = synapse_core::storage::StorageEngine::new(&b.home).unwrap();
-        let file = db.get_file("relay-test", merge_name).unwrap().unwrap();
-        let merged_revision = db.get_revision(&file.current_revision).unwrap().unwrap();
-        assert!(merged_revision.parent_1.is_some() && merged_revision.parent_2.is_some());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let file = db.get_file("relay-test", merge_name).unwrap().unwrap();
+                let head = db.get_revision(&file.current_revision).unwrap().unwrap();
+                if head.parent_1.is_some()
+                    && head.parent_2.is_some()
+                    && db.read_file_from_revision(&file.current_revision).unwrap() == merged
+                    && std::fs::read(b_folder.join(merge_name)).ok().as_deref() == Some(merged)
+                    && std::fs::read(a_folder.join(merge_name)).ok().as_deref() == Some(merged)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("both peers must converge on the committed two-parent merge");
     }
     assert!(list(&client, &b, "/api/v1/conflicts").await.is_empty());
 

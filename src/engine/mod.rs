@@ -565,7 +565,12 @@ impl SyncEngine {
     pub fn spawn_watcher(&self, folder_id: String, local_path: String) -> RecommendedWatcher {
         let engine = self.clone();
         let fid = folder_id.clone();
-        let root_path = PathBuf::from(&local_path);
+        // FSEvents reports canonical paths, including /private/var for /var.
+        // Watch the same spelling that we use to derive relative event paths.
+        let watch_path = PathBuf::from(&local_path);
+        #[cfg(unix)]
+        let watch_path = watch_path.canonicalize().unwrap_or(watch_path);
+        let root_path = watch_path.clone();
         let ignore_engine = engine.get_folder_ignore_engine(&fid, &root_path);
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
@@ -655,7 +660,9 @@ impl SyncEngine {
         })
         .expect("Failed to initialize notify watcher");
 
-        let _ = watcher.watch(Path::new(&local_path), RecursiveMode::Recursive);
+        if let Err(error) = watcher.watch(&watch_path, RecursiveMode::Recursive) {
+            warn!("Could not watch folder {folder_id}: {error}");
+        }
         watcher
     }
 }
