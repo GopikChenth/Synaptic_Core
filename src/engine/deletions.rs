@@ -200,12 +200,7 @@ impl SyncEngine {
             head = self.snapshot_working_file(folder, relative, Some(head), bytes)?;
         }
         let deletion = deletion_revision(vec![head.current_revision.clone()], &self.device_id);
-        if working.is_some()
-            || self
-                .storage
-                .read_file_from_revision(&head.current_revision)
-                .is_ok()
-        {
+        if working.is_some() || self.storage.revision_available(&head.current_revision)? {
             self.storage
                 .save_deletion_recovery(&head, &deletion.revision_hash)?;
         }
@@ -325,10 +320,7 @@ impl SyncEngine {
                 self.storage
                     .carry_deletion_recovery(head, &deletion.revision_hash)?;
             } else if working.is_some()
-                || self
-                    .storage
-                    .read_file_from_revision(&head.current_revision)
-                    .is_ok()
+                || self.storage.revision_available(&head.current_revision)?
             {
                 self.storage
                     .save_deletion_recovery(head, &deletion.revision_hash)?;
@@ -392,6 +384,69 @@ mod tests {
     use crate::engine::fs_utils::ensure_folder_marker;
     use crate::storage::FolderRecord;
     use std::sync::Arc;
+
+    #[test]
+    fn full_scan_detects_preserved_timestamps_and_reports_failed_deletions() {
+        let home = std::env::temp_dir().join(format!("scan-{}", uuid::Uuid::new_v4()));
+        let root = home.join("share");
+        {
+            let storage = StorageEngine::new(&home).unwrap();
+            let folder = FolderRecord::new("test", root.to_string_lossy());
+            ensure_folder_marker(&root, &folder.marker_name).unwrap();
+            storage.add_folder(&folder).unwrap();
+            let (events, _) = tokio::sync::broadcast::channel(32);
+            let conflicts = Arc::new(ConflictEngine::new(
+                storage.clone(),
+                events.clone(),
+                "local".into(),
+            ));
+            let engine = SyncEngine::new(storage.clone(), conflicts, events, "local".into());
+            let path = root.join("large.bin");
+            let mut data: Vec<u8> = (0..5_000_000u32)
+                .map(|i| i.wrapping_mul(2654435761).rotate_left(9) as u8)
+                .collect();
+            fs::write(&path, &data).unwrap();
+            let stamp =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(&path).unwrap());
+            assert_eq!(engine.index_folder("test").unwrap(), 1);
+            data[4_500_000] ^= 1;
+            fs::write(&path, &data).unwrap();
+            filetime::set_file_mtime(&path, stamp).unwrap();
+            assert_eq!(engine.index_folder("test").unwrap(), 1);
+            assert_eq!(engine.index_folder("test").unwrap(), 0);
+            let head = storage
+                .get_file("test", "large.bin")
+                .unwrap()
+                .unwrap()
+                .current_revision;
+            assert_eq!(storage.read_file_from_revision(&head).unwrap(), data);
+            assert_eq!(
+                storage.get_revision(&head).unwrap().unwrap().manifest_hash,
+                engine.chunker.chunk_metadata_only(&data).1
+            );
+
+            let db = rusqlite::Connection::open(home.join("synapse_metadata.db")).unwrap();
+            db.execute_batch("CREATE TRIGGER fail_delete BEFORE UPDATE ON files WHEN NEW.is_deleted=1 BEGIN SELECT RAISE(ABORT,'test write failure'); END;").unwrap();
+            fs::remove_file(path).unwrap();
+            assert!(engine.index_folder("test").is_err());
+            assert_eq!(
+                engine.get_folder_state("test"),
+                crate::state::FolderSyncState::Error
+            );
+            db.execute_batch("DROP TRIGGER fail_delete").unwrap();
+            engine.index_folder("test").unwrap();
+            engine.index_folder("test").unwrap();
+            assert!(
+                storage
+                    .get_file("test", "large.bin")
+                    .unwrap()
+                    .unwrap()
+                    .is_deleted
+            );
+            assert_eq!(storage.list_deletion_recoveries().unwrap().len(), 1);
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn deletion_conflict_preserves_unindexed_edits_and_undo_never_overwrites() {

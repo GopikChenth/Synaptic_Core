@@ -141,10 +141,7 @@ impl SyncEngine {
         &self,
         payload: &[u8],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let (chunks, _) = self.chunker.chunk_slice(payload);
-        for (info, data) in &chunks {
-            self.storage.put_chunk(&info.chunk_hash, data)?;
-        }
+        self.chunker.ingest(payload, &self.storage)?;
         Ok(())
     }
 
@@ -246,13 +243,10 @@ impl SyncEngine {
                 }
             }
 
-            if let Ok(existing_files) = self.storage.list_files_in_folder(folder_id) {
-                for file in existing_files {
-                    if !file.is_deleted && !seen_paths.contains(&file.relative_path) {
-                        if let Ok(path) = safe_join(&base_path, &file.relative_path) {
-                            let _ = self.record_missing_file(folder_id, &file.relative_path, &path);
-                        }
-                    }
+            for file in self.storage.list_files_in_folder(folder_id)? {
+                if !file.is_deleted && !seen_paths.contains(&file.relative_path) {
+                    let path = safe_join(&base_path, &file.relative_path)?;
+                    self.record_missing_file(folder_id, &file.relative_path, &path)?;
                 }
             }
 
@@ -285,36 +279,40 @@ impl SyncEngine {
         let rel_clean = sanitize_relative_path(relative_path);
         let _file_guard = self.conflict_engine.lock_file(folder_id, &rel_clean);
         let full_path = PathBuf::from(&folder.local_path).join(&rel_clean);
-        if !full_path.exists() {
+        if !full_path.try_exists()? {
             return Ok(false);
         }
-
-        let meta = fs::metadata(&full_path)?;
+        let file = fs::File::open(&full_path)?;
+        let meta = file.metadata()?;
         let file_size = meta.len();
-        let mtime_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        let modified = meta.modified()?;
+        let mtime_nanos = modified
+            .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
-
         let existing =
             self.normalize_deleted_head(self.storage.get_file(folder_id, &rel_clean)?)?;
-        if let Some(record) = &existing {
-            if record.size == file_size && record.mtime_nanos == mtime_nanos && !record.is_deleted {
-                return Ok(false);
-            }
-        }
 
-        let data = fs::read(&full_path)?;
+        // Timestamps can be preserved on edits. Always compare the content manifest.
+        let _ingestion = self
+            .storage
+            .ingestion
+            .read()
+            .map_err(|_| "ingestion lock poisoned")?;
+        let hashes = self.chunker.ingest(&file, &self.storage)?;
+        let after = fs::metadata(&full_path)?;
+        if after.len() != file_size || after.modified()? != modified {
+            return Err("file changed while indexing; retry scan".into());
+        }
         if let Some(record) = &existing {
-            if !record.is_deleted && record.size == data.len() as u64 {
+            if !record.is_deleted && record.size == file_size {
                 if let Some(revision) = self.storage.get_revision(&record.current_revision)? {
-                    let (_, manifest) = self.chunker.chunk_metadata_only(&data);
-                    if revision.manifest_hash == manifest {
-                        let mut current = record.clone();
-                        current.mtime_nanos = mtime_nanos;
-                        self.storage.upsert_file(&current)?;
+                    if revision.manifest_hash == Chunker::compute_manifest_hash(&hashes) {
+                        if record.mtime_nanos != mtime_nanos {
+                            let mut current = record.clone();
+                            current.mtime_nanos = mtime_nanos;
+                            self.storage.upsert_file(&current)?;
+                        }
                         return Ok(false);
                     }
                 }
@@ -325,12 +323,13 @@ impl SyncEngine {
             .map(|e| vec![e.current_revision.clone()])
             .unwrap_or_default();
 
-        let rev_node = self.conflict_engine.commit_revision(
+        let rev_node = self.conflict_engine.commit_chunks(
             folder_id,
             &rel_clean,
-            &data,
+            file_size,
             parent_hashes,
             mtime_nanos,
+            &hashes,
         )?;
 
         let _ = self.event_sender.send(CoreEvent::FileChanged {
@@ -570,22 +569,23 @@ impl SyncEngine {
         let ignore_engine = engine.get_folder_ignore_engine(&fid, &root_path);
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-            if let Ok(event) = res {
+            let handle_event = || -> Result<(), crate::BoxError> {
+                let event = res?;
                 match event.kind {
                     EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
                         if event.paths.len() == 2 {
                             if let Ok(old_rel) = event.paths[0].strip_prefix(&root_path) {
-                                let _ = engine.record_missing_file(
+                                engine.record_missing_file(
                                     &fid,
                                     &old_rel.to_string_lossy(),
                                     &event.paths[0],
-                                );
+                                )?;
                             }
                             if let Ok(new_rel) = event.paths[1].strip_prefix(&root_path) {
                                 if event.paths[1].is_file() {
                                     let new_rel_str = new_rel.to_string_lossy().to_string();
                                     if !ignore_engine.is_ignored(&new_rel_str, false) {
-                                        let _ = engine.index_single_file(&fid, &new_rel_str);
+                                        engine.index_single_file(&fid, &new_rel_str)?;
                                     }
                                 }
                             }
@@ -603,15 +603,15 @@ impl SyncEngine {
                                     if let Ok(rel) = path.strip_prefix(&root_path) {
                                         let rel_str = rel.to_string_lossy().to_string();
                                         if !ignore_engine.is_ignored(&rel_str, false) {
-                                            let _ = engine.index_single_file(&fid, &rel_str);
+                                            engine.index_single_file(&fid, &rel_str)?;
                                         }
                                     }
                                 } else if let Ok(rel) = path.strip_prefix(&root_path) {
-                                    let _ = engine.record_missing_file(
+                                    engine.record_missing_file(
                                         &fid,
                                         &rel.to_string_lossy(),
                                         &path,
-                                    );
+                                    )?;
                                 }
                             }
                         }
@@ -629,7 +629,7 @@ impl SyncEngine {
                                 if let Ok(rel) = path.strip_prefix(&root_path) {
                                     let rel_str = rel.to_string_lossy().to_string();
                                     if !ignore_engine.is_ignored(&rel_str, false) {
-                                        let _ = engine.index_single_file(&fid, &rel_str);
+                                        engine.index_single_file(&fid, &rel_str)?;
                                     }
                                 }
                             }
@@ -638,12 +638,18 @@ impl SyncEngine {
                     EventKind::Remove(_) => {
                         for path in event.paths {
                             if let Ok(rel) = path.strip_prefix(&root_path) {
-                                let _ =
-                                    engine.record_missing_file(&fid, &rel.to_string_lossy(), &path);
+                                engine.record_missing_file(&fid, &rel.to_string_lossy(), &path)?;
                             }
                         }
                     }
                     _ => {}
+                }
+                Ok(())
+            };
+            if let Err(error) = handle_event() {
+                warn!("Watcher failed for {fid}: {error}; retrying with a full scan");
+                if let Err(error) = engine.index_folder(&fid) {
+                    warn!("Recovery scan failed for {fid}: {error}");
                 }
             }
         })

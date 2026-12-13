@@ -41,6 +41,10 @@ env:
   ANDROID_API_LEVEL: "21"
 
 jobs:
+  checks:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   # ---------------------------------------------------------------------------
   meta:
     name: Version
@@ -274,7 +278,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ meta, desktop, android-build, android-emulator ]
+    needs: [ checks, meta, desktop, android-build, android-emulator ]
     runs-on: ubuntu-latest
     permissions:
       contents: write

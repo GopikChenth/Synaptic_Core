@@ -64,6 +64,24 @@ impl Chunker {
         hasher.finalize().to_hex().to_string()
     }
 
+    /// Hold at most one FastCDC window and one emitted chunk, plus ordered hashes.
+    pub(crate) fn ingest(
+        &self,
+        reader: impl std::io::Read,
+        storage: &crate::storage::StorageEngine,
+    ) -> Result<Vec<String>, crate::BoxError> {
+        let mut hashes = Vec::new();
+        for chunk in
+            fastcdc::v2020::StreamCDC::new(reader, self.min_size, self.avg_size, self.max_size)
+        {
+            let chunk = chunk?;
+            let hash = Self::hash_block(&chunk.data);
+            storage.put_chunk(&hash, &chunk.data)?;
+            hashes.push(hash);
+        }
+        Ok(hashes)
+    }
+
     /// Chunks arbitrary bytes using FastCDC and hashes each block with BLAKE3.
     /// Returns chunk metadata and calculates the Merkle manifest hash.
     pub fn chunk_slice(&self, data: &[u8]) -> (Vec<(ChunkInfo, Vec<u8>)>, String) {

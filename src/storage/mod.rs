@@ -276,6 +276,8 @@ fn conflict_status_from_db(conflict_id: &str, raw: &str) -> crate::state::Confli
 #[derive(Clone)]
 pub struct StorageEngine {
     conn: Arc<Mutex<Connection>>,
+    // Keep unreferenced chunks alive from streaming ingestion to revision commit.
+    pub(crate) ingestion: Arc<std::sync::RwLock<()>>,
     blocks_dir: PathBuf,
     quarantine_dir: PathBuf,
 }
@@ -302,6 +304,7 @@ impl StorageEngine {
 
         let engine = Self {
             conn: Arc::new(Mutex::new(conn)),
+            ingestion: Arc::default(),
             blocks_dir,
             quarantine_dir,
         };
@@ -338,6 +341,7 @@ impl StorageEngine {
 
         let engine = Self {
             conn: Arc::new(Mutex::new(conn)),
+            ingestion: Arc::default(),
             blocks_dir,
             quarantine_dir,
         };
@@ -1854,12 +1858,9 @@ impl StorageEngine {
         data: &[u8],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let file_path = self.get_chunk_file_path(chunk_hash);
-        let exists = file_path.exists();
-
-        if !exists {
-            let mut file = File::create(&file_path)?;
-            file.write_all(data)?;
-            file.sync_all()?;
+        // A crash must not leave a truncated chunk under its final content hash.
+        if !file_path.try_exists()? {
+            crate::engine::fs_utils::atomic_write_file(&file_path, data, None, None)?;
         }
 
         let conn = self.conn.lock().unwrap();
@@ -1879,6 +1880,10 @@ impl StorageEngine {
     pub fn garbage_collect_orphaned_chunks(
         &self,
     ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        let _exclusive = self
+            .ingestion
+            .write()
+            .map_err(|_| "ingestion lock poisoned")?;
         let candidates: Vec<String> = {
             let conn = self.conn.lock().unwrap();
             let mut statement =
@@ -1905,7 +1910,7 @@ impl StorageEngine {
         chunk_hash: &str,
     ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
         let file_path = self.get_chunk_file_path(chunk_hash);
-        if !file_path.exists() {
+        if !file_path.try_exists()? {
             return Ok(None);
         }
         let mut file = File::open(&file_path)?;
@@ -1944,6 +1949,28 @@ impl StorageEngine {
     /// Checks if a chunk is locally available in CAS.
     pub fn has_chunk(&self, chunk_hash: &str) -> bool {
         self.get_chunk_file_path(chunk_hash).exists()
+    }
+
+    /// Verify recoverability without assembling the whole file in memory.
+    pub(crate) fn revision_available(&self, revision_hash: &str) -> Result<bool, crate::BoxError> {
+        let Some(revision) = self.get_revision(revision_hash)? else {
+            return Ok(false);
+        };
+        let hashes = self.get_revision_chunks(revision_hash)?;
+        if crate::chunker::Chunker::compute_manifest_hash(&hashes) != revision.manifest_hash {
+            return Ok(false);
+        }
+        let mut total = 0;
+        for hash in hashes {
+            let Some(chunk) = self.get_chunk(&hash)? else {
+                return Ok(false);
+            };
+            if crate::chunker::Chunker::hash_block(&chunk) != hash {
+                return Ok(false);
+            }
+            total += chunk.len() as u64;
+        }
+        Ok(total == revision.file_size)
     }
 
     /// Assembles an entire file from its ordered chunk list.

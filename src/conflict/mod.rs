@@ -184,19 +184,39 @@ impl ConflictEngine {
         parent_hashes: Vec<String>,
         mtime_nanos: i64,
     ) -> Result<RevisionNode, Box<dyn std::error::Error + Send + Sync>> {
-        let (chunks, manifest) = self.chunker.chunk_slice(payload);
-        for (info, data) in &chunks {
-            self.storage.put_chunk(&info.chunk_hash, data)?;
-        }
+        let _guard = self
+            .storage
+            .ingestion
+            .read()
+            .map_err(|_| "ingestion lock poisoned")?;
+        let hashes = self.chunker.ingest(payload, &self.storage)?;
+        self.commit_chunks(
+            folder_id,
+            relative_path,
+            payload.len() as u64,
+            parent_hashes,
+            mtime_nanos,
+            &hashes,
+        )
+    }
 
-        let chunk_hashes: Vec<String> = chunks.into_iter().map(|(c, _)| c.chunk_hash).collect();
+    pub(crate) fn commit_chunks(
+        &self,
+        folder_id: &str,
+        relative_path: &str,
+        size: u64,
+        parent_hashes: Vec<String>,
+        mtime_nanos: i64,
+        chunk_hashes: &[String],
+    ) -> Result<RevisionNode, crate::BoxError> {
+        let manifest = Chunker::compute_manifest_hash(chunk_hashes);
         let rev_node = RevisionNode::new(
             parent_hashes.clone(),
             manifest.clone(),
             self.device_id.clone(),
             chrono::Utc::now().timestamp_millis() as u64,
             mtime_nanos,
-            payload.len() as u64,
+            size,
         );
 
         self.storage.insert_revision(
@@ -210,13 +230,13 @@ impl ConflictEngine {
                 file_size: rev_node.file_size,
                 created_at: mtime_nanos,
             },
-            &chunk_hashes,
+            chunk_hashes,
         )?;
 
         self.storage.upsert_file(&FileRecord {
             folder_id: folder_id.to_string(),
             relative_path: relative_path.to_string(),
-            size: payload.len() as u64,
+            size,
             mtime_nanos,
             current_revision: rev_node.revision_hash.clone(),
             is_deleted: false,
