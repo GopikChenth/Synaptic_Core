@@ -476,7 +476,16 @@ impl P2PManager {
         let replication_manager = self.clone();
         let mut file_event_rx = self.event_sender.subscribe();
         tokio::spawn(async move {
-            while let Ok(event) = file_event_rx.recv().await {
+            loop {
+                let event = match file_event_rx.recv().await {
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if let CoreEvent::PeerConnected { peer_id, .. } = event {
+                    replication_manager.catch_up_peer(peer_id);
+                    continue;
+                }
                 if let CoreEvent::FileChanged {
                     folder_id,
                     relative_path,
@@ -1026,17 +1035,19 @@ impl P2PManager {
                 .get_file(folder_id, &file.relative_path)?;
 
             if file.is_deleted {
-                if peer_device_id.is_some() && rev_map.contains_key(file.current_revision.as_str())
-                {
-                    let revision =
-                        crate::engine::deletions::legacy_deletion(file.current_revision.clone());
-                    self.import_revision_history(&revision.parent_hashes, revisions)?;
-                    if let Err(error) = self.sync_engine.reconcile_deletion(
-                        folder_id,
-                        &file.relative_path,
-                        &revision,
-                    ) {
-                        tracing::debug!(%error, "Legacy deletion could not be applied");
+                if peer_device_id.is_some() {
+                    if let Some(record) = rev_map.get(file.current_revision.as_str()) {
+                        let revision = if record.manifest_hash == crate::dag::DELETION_MANIFEST {
+                            RevisionNode::from_record(record)
+                        } else {
+                            crate::engine::deletions::legacy_deletion(file.current_revision.clone())
+                        };
+                        self.import_revision_history(&revision.parent_hashes, revisions)?;
+                        self.sync_engine.reconcile_deletion(
+                            folder_id,
+                            &file.relative_path,
+                            &revision,
+                        )?;
                     }
                 }
                 continue;
@@ -1089,6 +1100,7 @@ impl P2PManager {
                             "Failed to reconcile remote file {}/{}: {}",
                             folder_id, file.relative_path, e
                         );
+                        return Err(e);
                     }
                 }
             }
@@ -1133,6 +1145,8 @@ impl P2PManager {
                 Some(peer_addr),
             )
             .await?;
+        } else {
+            return Err("Peer did not return a folder index".into());
         }
 
         connection.close(0u32.into(), b"sync complete");

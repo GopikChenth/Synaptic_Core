@@ -1232,7 +1232,12 @@ async fn resume_device(
         PairingCheck::Apply => {}
     }
     match state.sync_engine.storage().set_device_paused(&id, false) {
-        Ok(_) => StatusCode::OK.into_response(),
+        Ok(_) => {
+            if let Some(manager) = &state.pairing {
+                manager.catch_up_peer(id);
+            }
+            StatusCode::OK.into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

@@ -122,6 +122,47 @@ impl P2PManager {
         Ok(())
     }
 
+    // File notices sent while a peer was paused or disconnected are not queued.
+    // Pull its current index once the route is usable again.
+    pub(crate) fn catch_up_peer(&self, peer: String) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            for delay in [1, 5, 15] {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                let Some(address) = manager.folder_peer_route(&peer).await else {
+                    continue;
+                };
+                let storage = manager.sync_engine.storage();
+                if !matches!(storage.get_device(&peer), Ok(Some(d)) if d.is_trusted && !d.is_paused)
+                {
+                    return;
+                }
+                let Ok(folders) = storage.list_folders() else {
+                    continue;
+                };
+                let mut complete = true;
+                for folder in folders {
+                    let id = &folder.folder_id;
+                    if folder.is_paused
+                        || !folder.parsed_sync_mode().can_receive()
+                        || !storage
+                            .list_folder_devices(id)
+                            .is_ok_and(|ids| ids.contains(&peer))
+                    {
+                        continue;
+                    }
+                    if let Err(error) = manager.sync_folder_from_peer(&peer, address, id).await {
+                        tracing::debug!(%error, "Could not refresh shared folder after reconnect");
+                        complete = false;
+                    }
+                }
+                if complete {
+                    return;
+                }
+            }
+        });
+    }
+
     pub(crate) async fn sync_accepted_folder(&self, peer: &str, folder: &str) {
         if let Some(address) = self.folder_peer_route(peer).await {
             if let Err(error) = self.sync_folder_from_peer(peer, address, folder).await {

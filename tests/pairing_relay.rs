@@ -332,22 +332,8 @@ mobile edit
             .error_for_status()
             .unwrap();
     }
-    std::fs::write(
-        a_folder.join(merge_name),
-        b"desktop final
-separator
-last
-",
-    )
-    .unwrap();
-    client
-        .post(format!("{}/api/v1/folders/relay-test/rescan", a.url))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    let merged = b"desktop final
+    // No new writes after resume. Catch-up must reconcile missed notices itself.
+    let merged = b"desktop updated
 separator
 mobile edit
 ";
