@@ -267,6 +267,9 @@ impl SyncEngine {
             None => return Err(format!("Folder not registered: {}", folder_id).into()),
         };
 
+        if folder.is_paused {
+            return Ok(false);
+        }
         // If folder is ReceiveOnly, do NOT index or propagate local changes to peers
         if !folder.parsed_sync_mode().can_send() {
             info!(

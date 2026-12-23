@@ -770,10 +770,13 @@ impl StorageEngine {
 
     pub fn set_folder_paused(&self, folder_id: &str, paused: bool) -> SqlResult<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        if conn.execute(
             "UPDATE folders SET is_paused = ?1 WHERE folder_id = ?2",
             params![if paused { 1 } else { 0 }, folder_id],
-        )?;
+        )? == 0
+        {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         Ok(())
     }
 
@@ -1401,6 +1404,7 @@ impl StorageEngine {
         self.conn.lock().unwrap().query_row(
             "SELECT EXISTS(
               SELECT 1 FROM folder_devices shares
+              JOIN folders folder ON folder.folder_id = shares.folder_id AND folder.is_paused = 0
               JOIN files f ON f.folder_id = shares.folder_id
               JOIN file_chunks chunks ON chunks.revision_hash = f.current_revision
               WHERE shares.device_id = ?2 AND f.is_deleted = 0 AND chunks.chunk_hash = ?1

@@ -141,8 +141,55 @@ pub struct PeerInfo {
     pub last_seen: std::time::Instant,
 }
 
+impl PeerInfo {
+    /// Probe a quiet LAN peer before presence expires. Never extend presence on send.
+    fn probe_target(&self, discovery_port: u16, ttl: Duration) -> Option<SocketAddr> {
+        let age = self.last_seen.elapsed();
+        let SocketAddr::V4(addr) = self.addr else {
+            return None;
+        };
+        if !addr.ip().is_private() || age < ttl / 3 || age >= ttl * 2 {
+            return None;
+        }
+        Some(SocketAddr::new(self.addr.ip(), discovery_port))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn probes_only_quiet_recent_lan_peers_on_the_discovery_port() {
+    let mut peer = PeerInfo {
+        device_id: "a".repeat(64),
+        device_name: "mobile".into(),
+        addr: "192.168.1.4:9190".parse().unwrap(),
+        last_seen: std::time::Instant::now(),
+    };
+    let ttl = Duration::from_secs(30);
+    assert_eq!(peer.probe_target(21027, ttl), None);
+    peer.last_seen -= Duration::from_secs(12);
+    assert_eq!(
+        peer.probe_target(21027, ttl),
+        Some("192.168.1.4:21027".parse().unwrap())
+    );
+    peer.addr = "203.0.113.1:9190".parse().unwrap();
+    assert_eq!(peer.probe_target(21027, ttl), None);
+    peer.addr = "192.168.1.4:9190".parse().unwrap();
+    peer.last_seen -= ttl * 2;
+    assert_eq!(peer.probe_target(21027, ttl), None);
+}
+
+type Sessions = Arc<std::sync::Mutex<HashMap<usize, (String, quinn::Connection)>>>;
+
+struct SessionGuard(Sessions, usize);
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
 #[derive(Clone)]
 pub struct P2PManager {
+    sessions: Sessions,
     identity: NodeIdentity,
     tls_identity: TlsIdentity,
     device_name: String,
@@ -156,6 +203,50 @@ pub struct P2PManager {
     pub(crate) watchers: Arc<std::sync::Mutex<HashMap<String, notify::RecommendedWatcher>>>,
     relay_endpoint: Arc<Mutex<Option<Endpoint>>>,
     relay_peers: Arc<Mutex<HashMap<String, (SocketAddr, std::time::Instant)>>>,
+}
+
+fn discovery_reply_target(
+    source: SocketAddr,
+    port: u16,
+    id: &str,
+    recent: &mut HashMap<std::net::Ipv4Addr, std::time::Instant>,
+) -> Option<SocketAddr> {
+    let SocketAddr::V4(address) = source else {
+        return None;
+    };
+    // Broadcasts originate on ephemeral ports. Replies originate on the listener
+    // port and must never generate another reply.
+    let ip = *address.ip();
+    if source.port() == port
+        || !ip.is_private()
+        || id.len() != 64
+        || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    recent.retain(|_, sent| sent.elapsed() < Duration::from_secs(4));
+    if recent.len() >= 128 || recent.contains_key(&ip) {
+        return None;
+    }
+    recent.insert(ip, std::time::Instant::now());
+    Some(SocketAddr::new(ip.into(), port))
+}
+
+#[cfg(test)]
+#[test]
+fn lan_beacon_replies_are_bounded_and_never_echo() {
+    let id = "ab".repeat(32);
+    let mut recent = HashMap::new();
+    let mut target = |addr: &str| {
+        discovery_reply_target(addr.parse().unwrap(), 21027, &id, &mut recent)
+    };
+    assert_eq!(target("192.168.1.2:21027"), None);
+    assert_eq!(target("203.0.113.2:41000"), None);
+    assert_eq!(
+        target("192.168.1.2:41000"),
+        Some("192.168.1.2:21027".parse().unwrap())
+    );
+    assert_eq!(target("192.168.1.2:41001"), None);
 }
 
 fn bind_discovery_socket(port: u16) -> Result<UdpSocket, Box<dyn std::error::Error + Send + Sync>> {
@@ -194,6 +285,7 @@ impl P2PManager {
             discovery_port: Arc::new(AtomicU16::new(0)),
             pairings: Arc::new(Mutex::new(pairing::Pairings::default())),
             watchers: Arc::default(),
+            sessions: Arc::default(),
             relay_endpoint: Arc::default(),
             relay_peers: Arc::default(),
         }
@@ -334,6 +426,19 @@ impl P2PManager {
         let storage_announcer = self.sync_engine.storage().clone();
         let presence = self.sync_engine.peer_presence().clone();
         let pairing_listener = self.clone();
+        // A multi-adapter host may receive a LAN broadcast but send its own via a
+        // different interface. Return a minimal beacon on the incoming LAN so the
+        // sender can learn our address for signed invitations and presence.
+        let reply = serde_json::to_vec(&DiscoveredPeer {
+            device_id: device_id.clone(),
+            device_name: self.device_name.clone(),
+            p2p_port,
+            folders: Vec::new(),
+            introduced_devices: Vec::new(),
+            cert_pin: None,
+        })
+        .expect("discovery beacon is serializable");
+        let probe = reply.clone();
 
         tokio::spawn(async move {
             let socket = match bind_discovery_socket(discovery_port) {
@@ -351,6 +456,7 @@ impl P2PManager {
                 .discovery_port
                 .store(discovery_port, Ordering::Relaxed);
             let mut buf = [0u8; 4096];
+            let mut replies = HashMap::new();
             loop {
                 if let Ok((len, src_addr)) = socket.recv_from(&mut buf).await {
                     if let Ok(packet) =
@@ -369,17 +475,23 @@ impl P2PManager {
                             let mut peer_addr = src_addr;
                             peer_addr.set_port(peer.p2p_port);
 
-                            match storage_listener.get_device(&peer.device_id) {
-                                Ok(Some(dev)) if dev.is_trusted && !dev.is_paused => {}
+                            let trusted = match storage_listener.get_device(&peer.device_id) {
+                                Ok(Some(dev)) if dev.is_trusted && !dev.is_paused => true,
                                 Ok(Some(_)) => continue,
-                                Ok(None) => {
-                                    pairing_listener
-                                        .remember_discovered_address(&peer.device_id, src_addr.ip())
-                                        .await;
-                                    continue;
-                                }
+                                Ok(None) => false,
                                 Err(_) => continue,
                             };
+                            if let Some(target) = discovery_reply_target(
+                                src_addr, discovery_port, &peer.device_id, &mut replies,
+                            ) {
+                                let _ = socket.send_to(&reply, target).await;
+                            }
+                            if !trusted {
+                                pairing_listener
+                                    .remember_discovered_address(&peer.device_id, src_addr.ip())
+                                    .await;
+                                continue;
+                            }
 
                             let is_new = Self::update_peer_info(
                                 &peers,
@@ -463,6 +575,25 @@ impl P2PManager {
 
                 if let Ok(payload) = serde_json::to_vec(&announcement) {
                     let _ = socket.send_to(&payload, target_addr).await;
+                }
+                // Wi-Fi may filter broadcasts while unicast still works. Use the
+                // ephemeral sender so the peer's listener returns a direct beacon.
+                let ttl = pairing_announcer.sync_engine.peer_presence().ttl();
+                let probes = pairing_announcer
+                    .peers
+                    .lock()
+                    .await
+                    .values()
+                    .filter_map(|peer| {
+                        let target = peer.probe_target(discovery_port, ttl)?;
+                        Some((peer.device_id.clone(), target))
+                    })
+                    .collect::<Vec<_>>();
+                for (id, target) in probes {
+                    if matches!(storage_announcer.get_device(&id), Ok(Some(dev)) if dev.is_trusted && !dev.is_paused)
+                    {
+                        let _ = socket.send_to(&probe, target).await;
+                    }
                 }
                 pairing_announcer
                     .send_pairing_requests(&socket, target_addr)
@@ -749,6 +880,51 @@ impl P2PManager {
         Ok(server_config)
     }
 
+    fn track_connection(
+        &self,
+        peer: &str,
+        conn: &quinn::Connection,
+    ) -> Result<SessionGuard, crate::BoxError> {
+        let id = conn.stable_id();
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(id, (peer.to_owned(), conn.clone()));
+        let guard = SessionGuard(self.sessions.clone(), id);
+        // Check after registration so a concurrent pause cannot miss a session.
+        if !self
+            .sync_engine
+            .storage()
+            .get_device(peer)?
+            .is_some_and(|d| d.is_trusted && !d.is_paused)
+        {
+            conn.close(0u32.into(), b"device paused");
+            return Err("Device unavailable".into());
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn disconnect_peer(&self, peer: &str) {
+        for (id, conn) in self.sessions.lock().unwrap().values() {
+            if id == peer {
+                conn.close(0u32.into(), b"device paused");
+            }
+        }
+    }
+
+    fn check_transfer(&self, folder: &str, peer: Option<&str>) -> Result<(), crate::BoxError> {
+        let db = self.sync_engine.storage();
+        if !db.get_folder(folder)?.is_some_and(|f| !f.is_paused) {
+            return Err("Folder paused or removed".into());
+        }
+        if let Some(id) = peer {
+            if db.get_device(id)?.is_some_and(|d| d.is_paused) {
+                return Err("Device paused".into());
+            }
+        }
+        Ok(())
+    }
+
     fn client_config_for_device(
         &self,
         device_id: &str,
@@ -867,19 +1043,27 @@ impl P2PManager {
         message: P2PMessage,
     ) -> Result<Option<P2PMessage>, Box<dyn std::error::Error + Send + Sync>> {
         let (_endpoint, connection) = self.connect_to_peer(device_id, address).await?;
-        self.request_on_connection(&connection, &message).await
+        self.request_on_connection(device_id, &connection, &message)
+            .await
     }
 
     async fn request_on_connection(
         &self,
+        peer: &str,
         connection: &quinn::Connection,
         message: &P2PMessage,
     ) -> Result<Option<P2PMessage>, crate::BoxError> {
+        let _session = self.track_connection(peer, connection)?;
         let response = match message {
-            P2PMessage::FileNotice { chunk_hashes, .. } => {
+            P2PMessage::FileNotice {
+                folder_id,
+                chunk_hashes,
+                ..
+            } => {
+                self.check_transfer(folder_id, Some(peer))?;
                 tokio::select! {
                     response = Self::send_on_connection(connection, message) => response,
-                    result = self.serve_notice_chunks(connection, chunk_hashes) => {
+                    result = self.serve_notice_chunks(connection, folder_id, peer, chunk_hashes) => {
                         result?;
                         Ok(None)
                     }
@@ -894,11 +1078,14 @@ impl P2PManager {
     async fn serve_notice_chunks(
         &self,
         connection: &quinn::Connection,
+        folder: &str,
+        peer: &str,
         offered: &[String],
     ) -> Result<(), crate::BoxError> {
         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
             let bytes = recv.read_to_end(4096).await?;
             if let Ok(P2PMessage::ChunkRequest { chunk_hash }) = serde_json::from_slice(&bytes) {
+                self.check_transfer(folder, Some(peer))?;
                 if offered.contains(&chunk_hash) {
                     if let Some(data) = self.sync_engine.storage().get_chunk(&chunk_hash)? {
                         send.write_all(&serde_json::to_vec(&P2PMessage::ChunkResponse {
@@ -962,6 +1149,7 @@ impl P2PManager {
         peer_addr: Option<SocketAddr>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         for chunk_hash in chunk_hashes {
+            self.check_transfer(folder_id, peer_device_id)?;
             if self.sync_engine.storage().get_chunk(chunk_hash)?.is_none() {
                 let data = if let Some(conn) = connection {
                     Self::fetch_chunk_on_connection(conn, chunk_hash).await?
@@ -1001,6 +1189,7 @@ impl P2PManager {
             .sync_engine
             .storage()
             .read_chunks_payload(chunk_hashes)?;
+        self.check_transfer(folder_id, peer_device_id)?;
         self.sync_engine.reconcile_remote_revision(
             folder_id,
             relative_path,
@@ -1029,6 +1218,7 @@ impl P2PManager {
             .collect();
 
         for file in files {
+            self.check_transfer(folder_id, peer_device_id)?;
             let local_file = self
                 .sync_engine
                 .storage()
@@ -1118,6 +1308,8 @@ impl P2PManager {
         folder_id: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (_endpoint, connection) = self.connect_to_peer(peer_device_id, peer_addr).await?;
+        let _session = self.track_connection(peer_device_id, &connection)?;
+        self.check_transfer(folder_id, Some(peer_device_id))?;
         let index_req = P2PMessage::IndexRequest {
             folder_id: folder_id.to_string(),
         };
@@ -1253,7 +1445,9 @@ impl P2PManager {
                     )
                     .await
                     {
-                        let _ = manager.request_on_connection(&connection, &notice).await;
+                        let _ = manager
+                            .request_on_connection(&peer_id, &connection, &notice)
+                            .await;
                         return;
                     }
                 }
@@ -1326,6 +1520,7 @@ async fn handle_quic_connection(
     let relayed = local_relay::is_relayed(remote_addr);
     let mut authenticated_peer_id: Option<String> = None;
     let mut verified_identity = false;
+    let mut session = None;
     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
         let buf = match recv.read_to_end(16 * 1024 * 1024).await {
             Ok(buf) => buf,
@@ -1385,6 +1580,30 @@ async fn handle_quic_connection(
             continue;
         }
 
+        let Some(peer) = authenticated_peer_id.as_deref() else {
+            continue;
+        };
+        if session.is_none() {
+            session = Some(manager.track_connection(peer, &conn)?);
+        }
+        let db = manager.sync_engine.storage();
+        let allowed = match &message {
+            P2PMessage::FileNotice { folder_id, .. }
+            | P2PMessage::DeletionNotice { folder_id, .. }
+            | P2PMessage::IndexRequest { folder_id }
+            | P2PMessage::IndexResponse { folder_id, .. } => {
+                manager.check_transfer(folder_id, Some(peer)).is_ok()
+            }
+            P2PMessage::ChunkRequest { chunk_hash }
+            | P2PMessage::EncryptedChunkRequest { chunk_hash } => {
+                db.chunk_shared_with_device(chunk_hash, peer)?
+            }
+            _ => true,
+        };
+        if !allowed {
+            send.finish()?;
+            continue;
+        }
         if let P2PMessage::FolderShares(snapshot) = &message {
             if verified_identity {
                 if let Some(peer) = authenticated_peer_id.as_deref() {

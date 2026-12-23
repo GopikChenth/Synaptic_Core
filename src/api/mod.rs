@@ -868,6 +868,7 @@ async fn pause_folder(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     match state.sync_engine.storage().set_folder_paused(&id, true) {
+        Err(rusqlite::Error::QueryReturnedNoRows) => StatusCode::NOT_FOUND.into_response(),
         Ok(_) => {
             state.watchers.lock().unwrap().remove(&id);
             state.sync_engine.refresh_folder_state(&id);
@@ -882,9 +883,25 @@ async fn resume_folder(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     match state.sync_engine.storage().set_folder_paused(&id, false) {
+        Err(rusqlite::Error::QueryReturnedNoRows) => StatusCode::NOT_FOUND.into_response(),
         Ok(_) => {
             if let Ok(Some(folder)) = state.sync_engine.storage().get_folder(&id) {
                 watch_folder(&state, &folder);
+                let engine = state.sync_engine.clone();
+                let folder_id = id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = engine.index_folder(&folder_id);
+                });
+                if let Some(manager) = &state.pairing {
+                    for peer in state
+                        .sync_engine
+                        .storage()
+                        .list_folder_devices(&id)
+                        .unwrap_or_default()
+                    {
+                        manager.catch_up_peer(peer);
+                    }
+                }
             }
             state.sync_engine.refresh_folder_state(&id);
             StatusCode::OK.into_response()
@@ -1218,7 +1235,12 @@ async fn pause_device(
         PairingCheck::Apply => {}
     }
     match state.sync_engine.storage().set_device_paused(&id, true) {
-        Ok(_) => StatusCode::OK.into_response(),
+        Ok(_) => {
+            if let Some(manager) = &state.pairing {
+                manager.disconnect_peer(&id);
+            }
+            StatusCode::OK.into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

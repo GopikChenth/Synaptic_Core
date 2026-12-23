@@ -57,6 +57,7 @@ impl P2PManager {
             };
             let result = tokio::time::timeout(Duration::from_secs(12), async {
                 let (_endpoint, conn) = self.connect_peer(&device.device_id, address, true).await?;
+                let _session = self.track_connection(&device.device_id, &conn)?;
                 let message = self.share_message(&device.device_id)?;
                 match Self::send_on_connection(&conn, &message).await? {
                     Some(P2PMessage::FolderShares(snapshot)) => {
@@ -85,7 +86,7 @@ impl P2PManager {
         for file in storage.pending_deletions(peer)? {
             if !storage
                 .get_folder(&file.folder_id)?
-                .is_some_and(|folder| folder.parsed_sync_mode().can_send())
+                .is_some_and(|folder| !folder.is_paused && folder.parsed_sync_mode().can_send())
             {
                 continue;
             }

@@ -165,6 +165,41 @@ async fn test_relay_pairing() -> [PathBuf; 2] {
     .await
     .expect("relay-only paired devices stayed offline");
 
+    // The pairing recipient can initiate an offer in the opposite direction.
+    let reverse = b.home.join("reverse");
+    std::fs::create_dir(&reverse).unwrap();
+    let original = reverse.join("keep.txt");
+    std::fs::write(&original, b"preserve me").unwrap();
+    let folder_pending = "/api/v1/cluster/pending/folders";
+    client
+        .post(format!("{}/api/v1/folders", b.url))
+        .json(&json!({"folder_id":"reverse","local_path":reverse,"shared_devices":[a.id]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let incoming = wait_for_peer(&client, &a, folder_pending, &b).await;
+    assert_eq!(incoming["folder_id"], "reverse");
+    assert_eq!(list(&client, &b, "/api/v1/folders").await.len(), 1);
+    client
+        .post(format!("{}{folder_pending}/reverse/reject", a.url))
+        .json(&json!({"device_id":b.id}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(25), async {
+        while !list(&client, &b, "/api/v1/folders").await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("decline did not reach the sender");
+    assert!(list(&client, &a, folder_pending).await.is_empty());
+    assert_eq!(std::fs::read(original).unwrap(), b"preserve me");
+
     let a_folder = a.home.join("share");
     std::fs::create_dir(&a_folder).unwrap();
     // Exercise watchers whose event paths differ from the configured alias.
@@ -186,7 +221,6 @@ async fn test_relay_pairing() -> [PathBuf; 2] {
         .error_for_status()
         .unwrap();
 
-    let folder_pending = "/api/v1/cluster/pending/folders";
     let offer = wait_for_peer(&client, &b, folder_pending, &a).await;
     assert_eq!(offer["folder_id"], "relay-test");
     assert_eq!(offer["folder_label"], "relay-test");
@@ -213,6 +247,49 @@ async fn test_relay_pairing() -> [PathBuf; 2] {
     })
     .await
     .expect("initial folder content did not arrive after approval");
+
+    // Pause one side of an already syncing pair. No further write or rescan
+    // should be required after resume to recover the missed change.
+    for (resource, name) in [
+        ("folders/relay-test".to_string(), "folder-paused.txt"),
+        (format!("devices/{}", a.id), "peer-paused.txt"),
+    ] {
+        let url = format!("{}/api/v1/{resource}", b.url);
+        client
+            .post(format!("{url}/pause"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        std::fs::write(a_folder.join(name), b"delayed").unwrap();
+        client
+            .post(format!("{}/api/v1/folders/relay-test/rescan", a.url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !b_folder.join(name).exists(),
+            "received {name} while paused"
+        );
+        client
+            .post(format!("{url}/resume"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while std::fs::read(b_folder.join(name)).ok().as_deref() != Some(b"delayed") {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("missed file did not arrive after resume");
+    }
 
     for (origin, from, to, file, bytes) in [
         (
