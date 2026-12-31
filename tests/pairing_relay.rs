@@ -448,6 +448,15 @@ mobile edit
     // Take the receiver offline, delete two files, and restart the sender
     // before reconnecting. An edit made while offline must survive.
     let b_home = b.finish().await;
+    let offline_head = || {
+        synapse_core::storage::StorageEngine::new(&b_home)
+            .unwrap()
+            .get_file("relay-test", "return.txt")
+            .unwrap()
+            .unwrap()
+            .current_revision
+    };
+    let before_edit = offline_head();
     std::fs::write(b_folder.join("return.txt"), b"edited while offline").unwrap();
     for name in ["from-windows.txt", "return.txt"] {
         std::fs::remove_file(a_folder.join(name)).unwrap();
@@ -471,6 +480,11 @@ mobile edit
     .expect("deletions were not persisted before restart");
 
     let a = Engine::start_at(a.finish().await, &relay_url, disc_a, quic_a).await;
+    assert_eq!(
+        offline_head(),
+        before_edit,
+        "a stopped watcher indexed the offline edit"
+    );
     let b = Engine::start_at(b_home, &relay_url, disc_b, quic_b).await;
     let restored_path = b_folder.join("from-windows.txt");
     let edited_path = b_folder.join("return.txt");

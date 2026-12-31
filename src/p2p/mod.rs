@@ -389,7 +389,7 @@ impl P2PManager {
     /// Periodically moves silent peers offline and emits `PEER_DISCONNECTED` for paired
     /// devices. The routing table is left intact so sync still reaches peers that are
     /// reachable but quiet (e.g. outside LAN discovery).
-    pub fn start_presence_monitor(&self) {
+    pub fn start_presence_monitor(&self) -> tokio::task::JoinHandle<()> {
         let presence = self.sync_engine.peer_presence().clone();
         let peer_count = self.peer_count.clone();
         let event_sender = self.event_sender.clone();
@@ -416,11 +416,11 @@ impl P2PManager {
                     }
                 }
             }
-        });
+        })
     }
 
     /// Spawns UDP broadcast discovery listener and periodic announcer.
-    pub fn start_discovery(&self, discovery_port: u16) {
+    pub fn start_discovery(&self, discovery_port: u16) -> [tokio::task::JoinHandle<()>; 3] {
         let device_id = self.identity.device_id.clone();
         let p2p_port = self.p2p_port;
         let peers = self.peers.clone();
@@ -444,7 +444,7 @@ impl P2PManager {
         .expect("discovery beacon is serializable");
         let probe = reply.clone();
 
-        tokio::spawn(async move {
+        let listener = tokio::spawn(async move {
             let socket = match bind_discovery_socket(discovery_port) {
                 Ok(s) => s,
                 Err(e) => {
@@ -531,7 +531,7 @@ impl P2PManager {
         let dev_name = self.device_name.clone();
         let cert_pin = self.tls_identity.certificate_pin();
         let pairing_announcer = self.clone();
-        tokio::spawn(async move {
+        let announcer = tokio::spawn(async move {
             let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
             let socket = match UdpSocket::bind(bind_addr).await {
                 Ok(s) => s,
@@ -613,7 +613,7 @@ impl P2PManager {
         // 3. Continuous FileNotice replication listener
         let replication_manager = self.clone();
         let mut file_event_rx = self.event_sender.subscribe();
-        tokio::spawn(async move {
+        let replication = tokio::spawn(async move {
             loop {
                 let event = match file_event_rx.recv().await {
                     Ok(event) => event,
@@ -636,6 +636,7 @@ impl P2PManager {
                 }
             }
         });
+        [listener, announcer, replication]
     }
 
     /// Processes introduced device announcements from a peer.

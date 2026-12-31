@@ -476,8 +476,12 @@ impl SynapseCore {
             Ok(count) => tracing::info!(count, "Verified redundant quarantine records"),
             Err(error) => tracing::warn!(%error,"Could not verify quarantine records"),
         });
-        self.p2p_manager.start_discovery(self.config.discovery_port);
-        self.p2p_manager.start_presence_monitor();
+        let mut background = self
+            .p2p_manager
+            .start_discovery(self.config.discovery_port)
+            .into_iter()
+            .collect::<Vec<_>>();
+        background.push(self.p2p_manager.start_presence_monitor());
 
         match self.storage.list_folders() {
             Ok(folders) => {
@@ -505,7 +509,7 @@ impl SynapseCore {
             }
         });
 
-        let mut background = vec![self.p2p_manager.start_folder_offers()];
+        background.push(self.p2p_manager.start_folder_offers());
         if let Some(endpoint) = &self.config.pairing_relay {
             match self.p2p_manager.start_pairing_relay(endpoint) {
                 Ok(task) => background.push(task),
@@ -570,10 +574,18 @@ impl SynapseCore {
             ExitReason::Shutdown
         };
 
-        for task in background {
+        // Discovery and replication retain manager clones. A watcher surviving a
+        // restart can observe an incoming unlink before the new engine commits
+        // its tombstone and create a competing deletion under a different lock.
+        background.push(p2p_handle);
+        for task in &background {
             task.abort();
         }
-        p2p_handle.abort();
+        for task in background {
+            let _ = task.await;
+        }
+        let watchers = std::mem::take(&mut *self.p2p_manager.watchers.lock().unwrap());
+        drop(watchers);
         let _ = std::fs::remove_file(&runtime_path);
         info!("Synapse Core engine stopped.");
         drop(self.lock);
