@@ -9,7 +9,7 @@ use crate::BoxError;
 const MAX_OFFER_BYTES: usize = 256;
 
 impl P2PManager {
-    async fn folder_peer_route(&self, peer: &str) -> Option<SocketAddr> {
+    pub(super) async fn folder_peer_route(&self, peer: &str) -> Option<SocketAddr> {
         let ttl = self.sync_engine.peer_presence().ttl();
         if let Some((address, _)) = self
             .relay_peers

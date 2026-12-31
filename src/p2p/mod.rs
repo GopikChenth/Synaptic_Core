@@ -73,6 +73,9 @@ pub enum P2PMessage {
         revision: RevisionNode,
         ancestors: Vec<RevisionRecord>,
     },
+    RestoreAck {
+        revision_hash: String,
+    },
     DeletionAck {
         revision_hash: String,
     },
@@ -94,6 +97,8 @@ pub enum P2PMessage {
         data: Vec<u8>,
     },
     FileNotice {
+        #[serde(default)]
+        confirm_restore: bool,
         folder_id: String,
         relative_path: String,
         revision: RevisionNode,
@@ -720,6 +725,7 @@ impl P2PManager {
             | P2PMessage::FolderShares(_)
             | P2PMessage::FolderSharesAck
             | P2PMessage::DeletionNotice { .. }
+            | P2PMessage::RestoreAck { .. }
             | P2PMessage::DeletionAck { .. } => Ok(None),
             P2PMessage::ChunkRequest { chunk_hash } => {
                 if let Some(data) = self.sync_engine.storage().get_chunk(&chunk_hash)? {
@@ -836,6 +842,7 @@ impl P2PManager {
                 ancestors,
                 chunk_hashes,
                 is_deleted,
+                ..
             } => {
                 if let Ok(Some(_)) = self.sync_engine.storage().get_folder(&folder_id) {
                     if !is_deleted {
@@ -1398,7 +1405,12 @@ impl P2PManager {
         };
 
         let ancestors = self.revision_history(&rev_node.parent_hashes)?;
+        let confirm_restore = ancestors.iter().any(|r| {
+            r.manifest_hash == crate::dag::DELETION_MANIFEST
+                && rev_node.parent_hashes.contains(&r.revision_hash)
+        });
         let notice = P2PMessage::FileNotice {
+            confirm_restore,
             ancestors,
             folder_id: folder_id.to_string(),
             relative_path: relative_path.to_string(),
@@ -1415,6 +1427,23 @@ impl P2PManager {
             .map(|peer| (peer.device_id.clone(), peer.addr))
             .collect::<HashMap<_, _>>();
         let shared = self.sync_engine.storage().list_folder_devices(folder_id)?;
+        // An undo or a keep-file decision may race with the initial index pull.
+        // Retry only these revisions and re-resolve the route on every attempt.
+        if confirm_restore {
+            for peer in shared {
+                if peer == self.identity.device_id {
+                    continue;
+                }
+                let manager = self.clone();
+                let restore = notice.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = manager.deliver_restore(&peer, &restore).await {
+                        tracing::warn!(%error, "Restore delivery deferred until the next index sync");
+                    }
+                });
+            }
+            return Ok(());
+        }
         let ttl = self.sync_engine.peer_presence().ttl();
         let mut relayed = self.relay_peers.lock().await;
         relayed.retain(|_, (_, seen)| seen.elapsed() < ttl);
@@ -1460,6 +1489,59 @@ impl P2PManager {
         }
 
         Ok(())
+    }
+
+    async fn deliver_restore(
+        &self,
+        peer: &str,
+        notice: &P2PMessage,
+    ) -> Result<(), crate::BoxError> {
+        let P2PMessage::FileNotice {
+            folder_id,
+            relative_path,
+            revision,
+            ..
+        } = notice
+        else {
+            return Err("Expected a restored file".into());
+        };
+        let db = self.sync_engine.storage();
+        for delay in [0, 2, 4] {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            if !db
+                .get_folder(folder_id)?
+                .is_some_and(|f| !f.is_paused && f.parsed_sync_mode().can_send())
+                || !db
+                    .get_device(peer)?
+                    .is_some_and(|d| d.is_trusted && !d.is_paused)
+                || !db
+                    .list_folder_devices(folder_id)?
+                    .iter()
+                    .any(|id| id == peer)
+                || !db
+                    .get_file(folder_id, relative_path)?
+                    .is_some_and(|f| !f.is_deleted && f.current_revision == revision.revision_hash)
+            {
+                return Ok(());
+            }
+            let Some(address) = self.folder_peer_route(peer).await else {
+                continue;
+            };
+            let Ok(Ok((_endpoint, connection))) =
+                tokio::time::timeout(Duration::from_secs(4), self.connect_to_peer(peer, address))
+                    .await
+            else {
+                continue;
+            };
+            if matches!(self.request_on_connection(peer, &connection, notice).await,
+                Ok(Some(P2PMessage::RestoreAck { revision_hash })) if revision_hash == revision.revision_hash)
+            {
+                return Ok(());
+            }
+        }
+        Err("No acknowledgement of restored revision".into())
     }
 
     /// Spawns the QUIC server loop handling incoming peer connections.
@@ -1693,6 +1775,7 @@ async fn handle_quic_connection(
         }
 
         if let P2PMessage::FileNotice {
+            confirm_restore,
             folder_id,
             relative_path,
             revision,
@@ -1728,7 +1811,7 @@ async fn handle_quic_connection(
                     }
                 } else {
                     manager.import_revision_history(&revision.parent_hashes, ancestors)?;
-                    let _ = manager
+                    match manager
                         .fetch_chunks_and_reconcile(
                             folder_id,
                             relative_path,
@@ -1738,7 +1821,19 @@ async fn handle_quic_connection(
                             authenticated_peer_id.as_deref(),
                             Some(remote_addr),
                         )
-                        .await;
+                        .await
+                    {
+                        Ok(()) if *confirm_restore => {
+                            let ack = P2PMessage::RestoreAck {
+                                revision_hash: revision.revision_hash.clone(),
+                            };
+                            send.write_all(&serde_json::to_vec(&ack)?).await?;
+                        }
+                        Ok(()) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "Could not apply incoming file notice")
+                        }
+                    }
                 }
             }
             let _ = send.finish();
