@@ -485,14 +485,57 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), b"unindexed edit");
             let pending = storage.list_pending_conflicts().unwrap();
             assert_eq!(pending.len(), 1);
-            conflicts
-                .resolve(
-                    &pending[0].conflict_id,
-                    &ResolveRequest {
-                        action: ResolveAction::AcceptRemote,
-                        merged_content: None,
-                    },
+            let action = ResolveRequest {
+                action: ResolveAction::AcceptRemote,
+                merged_content: None,
+            };
+            let id = &pending[0].conflict_id;
+            storage.ignore_conflict(id).unwrap();
+            storage
+                .stage_quarantine_conflict(
+                    "older-prompt",
+                    "test",
+                    "notes.txt",
+                    None,
+                    &remote.parent_hashes[0],
+                    &pending[0].remote_revision,
+                    b"",
                 )
+                .unwrap();
+            assert_eq!(conflicts.reconcile_pending().unwrap(), 1);
+            assert!(storage.list_pending_conflicts().unwrap().is_empty());
+            storage.reopen_conflict(id).unwrap();
+            assert!(conflicts
+                .resolve_checked(id, &action, Some("test"), false)
+                .is_err());
+            assert!(conflicts
+                .resolve_checked(id, &action, Some("other"), true)
+                .is_err());
+            fs::write(&path, b"later edit").unwrap();
+            assert!(conflicts
+                .resolve_checked(id, &action, Some("test"), true)
+                .is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"later edit");
+            fs::write(&path, b"unindexed edit").unwrap();
+            storage
+                .stage_quarantine_conflict(
+                    "old-copy",
+                    "test",
+                    "notes.txt",
+                    None,
+                    &pending[0].local_revision,
+                    &pending[0].remote_revision,
+                    b"",
+                )
+                .unwrap();
+            assert!(conflicts
+                .resolve_checked(id, &action, Some("test"), true)
+                .is_err());
+            assert_eq!(conflicts.reconcile_pending().unwrap(), 1);
+            let current = storage.list_pending_conflicts().unwrap();
+            assert_eq!(current.len(), 1);
+            conflicts
+                .resolve_checked(&current[0].conflict_id, &action, Some("test"), true)
                 .unwrap();
             assert!(!path.exists());
 

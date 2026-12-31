@@ -237,9 +237,8 @@ fn discovery_reply_target(
 fn lan_beacon_replies_are_bounded_and_never_echo() {
     let id = "ab".repeat(32);
     let mut recent = HashMap::new();
-    let mut target = |addr: &str| {
-        discovery_reply_target(addr.parse().unwrap(), 21027, &id, &mut recent)
-    };
+    let mut target =
+        |addr: &str| discovery_reply_target(addr.parse().unwrap(), 21027, &id, &mut recent);
     assert_eq!(target("192.168.1.2:21027"), None);
     assert_eq!(target("203.0.113.2:41000"), None);
     assert_eq!(
@@ -482,7 +481,10 @@ impl P2PManager {
                                 Err(_) => continue,
                             };
                             if let Some(target) = discovery_reply_target(
-                                src_addr, discovery_port, &peer.device_id, &mut replies,
+                                src_addr,
+                                discovery_port,
+                                &peer.device_id,
+                                &mut replies,
                             ) {
                                 let _ = socket.send_to(&reply, target).await;
                             }

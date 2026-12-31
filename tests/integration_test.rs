@@ -272,8 +272,8 @@ fn unreadable_ancestry_and_invalid_utf8_are_quarantined() {
         (
             "missing-base.md",
             None,
-            b"same bytes".as_slice(),
-            b"same bytes".as_slice(),
+            b"local bytes".as_slice(),
+            b"other bytes".as_slice(),
         ),
         (
             "invalid-text.md",
@@ -341,6 +341,115 @@ other
 // =============================================================================
 // TEST 2: TIER 2 VIRTUAL QUARANTINE ZERO DISK POLLUTION
 // =============================================================================
+
+#[test]
+fn identical_binary_branches_converge_and_legacy_duplicates_are_retained() {
+    let h = TestHarness::new();
+    let root = h.temp_dir.join("vault");
+    fs::create_dir_all(&root).unwrap();
+    let mut folder = FolderRecord::new("vault", root.to_string_lossy());
+    folder.conflict_policy = "MANUAL".into();
+    h.storage.add_folder(&folder).unwrap();
+    let name = "a.jpg";
+    let bytes = b"a\0b";
+    fs::write(root.join(name), bytes).unwrap();
+    h.sync_engine.index_single_file("vault", name).unwrap();
+    let head = h.storage.get_file("vault", name).unwrap().unwrap();
+    let chunks = h
+        .storage
+        .get_revision_chunks(&head.current_revision)
+        .unwrap();
+    let remote = RevisionNode::new(
+        vec![],
+        Chunker::compute_manifest_hash(&chunks),
+        "peer".into(),
+        9,
+        123,
+        3,
+    );
+    for _ in 0..2 {
+        h.sync_engine
+            .reconcile_remote_revision("vault", name, &remote, &chunks, bytes)
+            .unwrap();
+    }
+    let new = h.storage.get_file("vault", name).unwrap().unwrap();
+    let merged = h
+        .storage
+        .get_revision(&new.current_revision)
+        .unwrap()
+        .unwrap();
+    assert!(merged.parent_2.is_some());
+    assert_eq!(h.storage.pending_file_count().unwrap(), 0);
+    for id in ["old1", "old2"] {
+        h.storage
+            .stage_quarantine_conflict(
+                id,
+                "vault",
+                name,
+                None,
+                &head.current_revision,
+                &remote.revision_hash,
+                bytes,
+            )
+            .unwrap();
+    }
+    assert_eq!(h.storage.pending_file_count().unwrap(), 1);
+    fs::write(root.join(name), b"new").unwrap();
+    assert_eq!(
+        h.sync_engine.conflict_engine().reconcile_pending().unwrap(),
+        0
+    );
+    fs::write(root.join(name), bytes).unwrap();
+    assert_eq!(
+        h.sync_engine.conflict_engine().reconcile_pending().unwrap(),
+        2
+    );
+    assert_eq!(h.storage.pending_file_count().unwrap(), 0);
+    assert_eq!(
+        fs::read(
+            h.storage
+                .get_conflict("old1")
+                .unwrap()
+                .unwrap()
+                .staged_payload_path
+        )
+        .unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn folder_preferences_only_select_the_requested_version() {
+    for (policy, winner) in [
+        ("KEEP_BOTH", "local"),
+        ("ACCEPT_LOCAL", "local"),
+        ("ACCEPT_REMOTE", "remote"),
+    ] {
+        let h = TestHarness::new();
+        let root = h.temp_dir.join("docs");
+        fs::create_dir_all(&root).unwrap();
+        let mut folder = FolderRecord::new("docs", root.to_string_lossy());
+        folder.conflict_policy = policy.into();
+        h.storage.add_folder(&folder).unwrap();
+        fs::write(root.join("a.txt"), "local").unwrap();
+        h.sync_engine.index_single_file("docs", "a.txt").unwrap();
+        let bytes = b"remote";
+        let chunks = vec![Chunker::hash_block(bytes)];
+        let rev = RevisionNode::new(
+            vec![],
+            Chunker::compute_manifest_hash(&chunks),
+            "peer".into(),
+            11,
+            123,
+            6,
+        );
+        h.sync_engine
+            .reconcile_remote_revision("docs", "a.txt", &rev, &chunks, bytes)
+            .unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), winner);
+        assert_eq!(h.storage.pending_file_count().unwrap(), 0);
+    }
+}
 
 #[tokio::test]
 async fn test_tier2_virtual_quarantine_zero_pollution() {
@@ -410,6 +519,17 @@ async fn test_tier2_virtual_quarantine_zero_pollution() {
         )
         .unwrap();
 
+    // A retransmission must not create another prompt or staged copy.
+    harness
+        .sync_engine
+        .reconcile_remote_revision(
+            folder_id,
+            file_rel,
+            &remote_rev,
+            &remote_chunk_hashes,
+            remote_content.as_bytes(),
+        )
+        .unwrap();
     // 5. CRITICAL CHECK: ZERO FILESYSTEM POLLUTION!
     let disk_content = fs::read_to_string(&file_path).unwrap();
     assert_eq!(disk_content, local_content);
@@ -1253,6 +1373,92 @@ async fn test_folder_lifecycle_controls_status_and_ignores() {
 // =============================================================================
 // TEST 6: CONFLICT ENDPOINTS (DIFF GENERATION, ACCEPT LOCAL/REMOTE/CUSTOM/KEEP_BOTH)
 // =============================================================================
+
+#[tokio::test]
+async fn folder_actions_recheck_scope_and_preserve_new_edits() {
+    let h = TestHarness::new();
+    let router = ApiServer::create_router(h.app_state.clone());
+    let post = |uri: &str, body: serde_json::Value| {
+        router.clone().oneshot(
+            Request::builder()
+                .uri(uri)
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    for folder in ["vault", "other"] {
+        let root = h.temp_dir.join(folder);
+        fs::create_dir_all(&root).unwrap();
+        h.storage
+            .add_folder(&FolderRecord::new(folder, root.to_string_lossy()))
+            .unwrap();
+    }
+    let stage = |folder, path| h.stage_conflict(folder, path, "base", "local", "remote", "peer");
+    let selected = stage("vault", "note.md");
+    let changed = stage("vault", "edited.md");
+    let other = stage("other", "outside.md");
+    fs::write(h.temp_dir.join("vault/edited.md"), "unindexed").unwrap();
+    let res = post(
+        "/api/v1/resolve-folder-conflicts",
+        serde_json::json!({
+            "folder_id":"vault", "conflict_ids":[selected, changed, other], "action":"ACCEPT_REMOTE"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 128).await.unwrap();
+    assert_eq!(&body[..], b"1");
+    assert_eq!(h.storage.pending_file_count().unwrap(), 2);
+    assert_eq!(
+        fs::read_to_string(h.temp_dir.join("vault/note.md")).unwrap(),
+        "remote"
+    );
+    assert_eq!(
+        fs::read_to_string(h.temp_dir.join("vault/edited.md")).unwrap(),
+        "unindexed"
+    );
+    assert_eq!(
+        fs::read_to_string(h.temp_dir.join("other/outside.md")).unwrap(),
+        "local"
+    );
+    let res = post(
+        "/api/v1/conflict-policies",
+        serde_json::json!({
+            "folder_id":"vault", "policy":"KEEP_BOTH"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = post(
+        "/api/v1/folders",
+        serde_json::json!({
+            "folder_id":"vault","local_path":h.temp_dir.join("vault"),"is_paused":true
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(res.status().is_success());
+    assert_eq!(
+        h.storage
+            .get_folder("vault")
+            .unwrap()
+            .unwrap()
+            .conflict_policy,
+        "KEEP_BOTH"
+    );
+    assert_eq!(
+        h.storage
+            .get_folder("other")
+            .unwrap()
+            .unwrap()
+            .conflict_policy,
+        "THREE_WAY_AUTO"
+    );
+}
 
 #[tokio::test]
 async fn test_conflict_endpoints_diff_and_resolution_actions() {

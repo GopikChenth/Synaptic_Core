@@ -6,6 +6,7 @@
 //! - Tier 3: Interactive UI Visual Merge decision executor.
 
 pub mod diff3;
+mod reconcile;
 
 use std::fs;
 use std::path::Path;
@@ -315,15 +316,28 @@ impl ConflictEngine {
         };
 
         let full_local_path = safe_join(Path::new(&folder.local_path), relative_path)?;
-        let local_payload = if full_local_path.exists() {
-            fs::read(&full_local_path)?
-        } else {
-            Vec::new()
-        };
+        let local_payload = read_working_file(&full_local_path)?
+            .ok_or("Working file missing during reconciliation")?;
+        if local_payload == remote_payload {
+            self.join_equal(folder_id, relative_path, local_rev, remote_rev)?;
+            return Ok(true);
+        }
+        let key = serde_json::to_vec(&(folder_id, relative_path, local_rev, remote_rev))?;
+        let conflict_id = format!("cnf_{}", blake3::hash(&key).to_hex());
+        if self.storage.get_conflict(&conflict_id)?.is_some()
+            || self
+                .storage
+                .already_staged(folder_id, relative_path, local_rev, remote_rev)?
+        {
+            return Ok(false);
+        }
 
         let policy = folder.parsed_conflict_policy();
 
-        if policy == crate::state::ConflictPolicy::Lww {
+        let indexed = self.storage.get_revision(local_rev)?.is_some_and(|rev| {
+            rev.manifest_hash == self.chunker.chunk_metadata_only(&local_payload).1
+        });
+        if indexed && policy == crate::state::ConflictPolicy::Lww {
             let local_meta = fs::metadata(&full_local_path).ok();
             let local_mtime = local_meta
                 .as_ref()
@@ -367,7 +381,8 @@ impl ConflictEngine {
         let base_payload =
             base_rev.and_then(|revision| self.storage.read_file_from_revision(revision).ok());
         let merge_inputs = base_payload.as_deref().and_then(|base| {
-            if policy != crate::state::ConflictPolicy::ThreeWayAuto
+            if !indexed
+                || policy != crate::state::ConflictPolicy::ThreeWayAuto
                 || !Self::is_text_file(relative_path, base)
                 || !Self::is_text_file(relative_path, &local_payload)
                 || !Self::is_text_file(relative_path, remote_payload)
@@ -424,7 +439,7 @@ impl ConflictEngine {
 
         // Tier 2: Quarantine & Virtual Staging (Zero Filesystem Pollution)
         // Local working copy is NEVER renamed or overwritten!
-        let conflict_id = format!("cnf_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+
         let _staged_path = self.storage.stage_quarantine_conflict(
             &conflict_id,
             folder_id,
@@ -434,6 +449,33 @@ impl ConflictEngine {
             remote_rev,
             remote_payload,
         )?;
+
+        use crate::state::ConflictPolicy;
+        let fallback = match policy {
+            ConflictPolicy::KeepBoth => Some(ResolveAction::KeepBoth),
+            ConflictPolicy::PreferLocal => Some(ResolveAction::AcceptLocal),
+            ConflictPolicy::PreferRemote => Some(ResolveAction::AcceptRemote),
+            _ => None,
+        };
+        if let Some(action) = fallback {
+            let c = self
+                .storage
+                .get_conflict(&conflict_id)?
+                .ok_or("Missing staged conflict")?;
+            if self.storage.pending_versions(folder_id, relative_path)? == 1
+                && self.current_pair(&c, &full_local_path)?
+            {
+                self.resolve_locked(
+                    &conflict_id,
+                    &ResolveRequest {
+                        action,
+                        merged_content: None,
+                    },
+                    true,
+                )?;
+                return Ok(true);
+            }
+        }
 
         let mime = Self::detect_mime_type(relative_path, remote_payload);
         let local_meta = fs::metadata(&full_local_path).ok();
@@ -549,6 +591,7 @@ impl ConflictEngine {
         path: &Path,
         req: &ResolveRequest,
         remote_deleted: bool,
+        bulk: bool,
     ) -> Result<(), crate::BoxError> {
         let choose_remote = match req.action {
             ResolveAction::AcceptLocal => false,
@@ -592,6 +635,9 @@ impl ConflictEngine {
                     .read_file_from_revision(&head.current_revision)
                     .is_ok_and(|saved| saved == bytes)
                 {
+                    if bulk {
+                        return Err("File changed during deletion review".into());
+                    }
                     let snapshot = self.commit_revision(
                         folder,
                         relative,
@@ -640,7 +686,12 @@ impl ConflictEngine {
                 chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
             )?
         };
-        self.storage.resolve_conflict(&conflict.conflict_id)?;
+        if bulk {
+            self.storage
+                .resolve_conflict_retaining_payload(&conflict.conflict_id)?;
+        } else {
+            self.storage.resolve_conflict(&conflict.conflict_id)?;
+        }
         let _ = self.event_sender.send(CoreEvent::FileChanged {
             folder_id: folder.clone(),
             relative_path: relative.clone(),
@@ -659,6 +710,40 @@ impl ConflictEngine {
         conflict_id: &str,
         req: &ResolveRequest,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.resolve_checked(conflict_id, req, None, false)
+    }
+
+    pub(crate) fn resolve_checked(
+        &self,
+        conflict_id: &str,
+        req: &ResolveRequest,
+        bulk_folder: Option<&str>,
+        deletion_group: bool,
+    ) -> Result<(), crate::BoxError> {
+        let c = self
+            .storage
+            .get_conflict(conflict_id)?
+            .ok_or("Unknown conflict")?;
+        let _guard = self.lock_file(&c.folder_id, &c.relative_path);
+        if let Some(folder) = bulk_folder {
+            if c.folder_id != folder
+                || self.storage.pending_versions(folder, &c.relative_path)? != 1
+                || (self.storage.is_deletion_revision(&c.local_revision)?
+                    || self.storage.is_deletion_revision(&c.remote_revision)?)
+                    != deletion_group
+            {
+                return Err("Review this conflict individually".into());
+            }
+        }
+        self.resolve_locked(conflict_id, req, bulk_folder.is_some())
+    }
+
+    fn resolve_locked(
+        &self,
+        conflict_id: &str,
+        req: &ResolveRequest,
+        bulk: bool,
+    ) -> Result<(), crate::BoxError> {
         let conflict = match self.storage.get_conflict(conflict_id)? {
             Some(c) => c,
             None => return Err(format!("Conflict ID not found: {}", conflict_id).into()),
@@ -692,7 +777,6 @@ impl ConflictEngine {
         };
 
         let local_path = safe_join(Path::new(&folder.local_path), &conflict.relative_path)?;
-        let _file_guard = self.lock_file(&conflict.folder_id, &conflict.relative_path);
         let local_deleted = self
             .storage
             .is_deletion_revision(&conflict.local_revision)?;
@@ -710,9 +794,42 @@ impl ConflictEngine {
             }) {
                 return Err("This conflict was already handled".into());
             }
-            return self.resolve_deletion(&conflict, &local_path, req, remote_deleted);
+            if bulk {
+                let head = self
+                    .storage
+                    .get_file(&conflict.folder_id, &conflict.relative_path)?
+                    .ok_or("File missing")?;
+                if local_deleted == remote_deleted
+                    || head.current_revision != conflict.local_revision
+                    || head.is_deleted != local_deleted
+                    || (!local_deleted
+                        && !self.matches_revision(&local_path, &conflict.local_revision)?)
+                    || (!remote_deleted
+                        && !self.matches_revision(
+                            Path::new(&conflict.staged_payload_path),
+                            &conflict.remote_revision,
+                        )?)
+                {
+                    return Err("Deletion changed since review".into());
+                }
+            }
+            return self.resolve_deletion(&conflict, &local_path, req, remote_deleted, bulk);
         }
 
+        if !self.current_pair(&conflict, &local_path)? {
+            if !bulk
+                && matches!(req.action, ResolveAction::KeepBoth)
+                && Path::new(&conflict.staged_payload_path).is_file()
+                && local_path.is_file()
+            {
+                self.storage
+                    .resolve_conflict_retaining_payload(conflict_id)?;
+                return Ok(());
+            }
+            return Err(
+                "File changed or missing since detection. Review both versions again.".into(),
+            );
+        }
         match req.action {
             ResolveAction::AcceptLocal | ResolveAction::KeepBoth => {
                 let keep_both = matches!(req.action, ResolveAction::KeepBoth);
@@ -728,11 +845,8 @@ impl ConflictEngine {
                     .map(|d| d.as_nanos() as i64)
                     .unwrap_or_else(|| chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
 
-                let local_bytes = if local_path.exists() {
-                    fs::read(&local_path)?
-                } else {
-                    Vec::new()
-                };
+                let local_bytes =
+                    read_working_file(&local_path)?.ok_or("Working file disappeared")?;
 
                 let merge_rev = self.commit_revision(
                     &conflict.folder_id,
@@ -745,7 +859,7 @@ impl ConflictEngine {
                     mtime_nanos,
                 )?;
 
-                if keep_both {
+                if keep_both || bulk {
                     self.storage
                         .resolve_conflict_retaining_payload(conflict_id)?;
                 } else {
@@ -772,7 +886,12 @@ impl ConflictEngine {
                     ],
                     chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
                 )?;
-                self.storage.resolve_conflict(conflict_id)?;
+                if bulk {
+                    self.storage
+                        .resolve_conflict_retaining_payload(conflict_id)?;
+                } else {
+                    self.storage.resolve_conflict(conflict_id)?;
+                }
                 let _ = self.event_sender.send(CoreEvent::FileChanged {
                     folder_id: conflict.folder_id.clone(),
                     relative_path: conflict.relative_path.clone(),

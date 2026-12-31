@@ -457,6 +457,9 @@ impl StorageEngine {
                 detected_at INTEGER NOT NULL
             );
 
+            CREATE INDEX IF NOT EXISTS pending_file_versions ON quarantine_conflicts
+              (status, folder_id, relative_path, local_revision, remote_revision);
+
             -- Cluster & Paired Devices
             CREATE TABLE IF NOT EXISTS devices (
                 device_id TEXT PRIMARY KEY,
@@ -2194,6 +2197,77 @@ impl StorageEngine {
         )?;
 
         Ok(staged_path)
+    }
+
+    pub(crate) fn retire_pending(&self, id: &str) -> SqlResult<usize> {
+        self.conn.lock().unwrap().execute("UPDATE quarantine_conflicts SET status='RESOLVED' WHERE conflict_id=?1 AND status='PENDING'",[id])
+    }
+
+    // Issue a fresh ID so an open review cannot act on a newer local version.
+    pub(crate) fn refresh_pending(
+        &self,
+        c: &QuarantineConflict,
+        head: &str,
+        base: Option<&str>,
+        id: &str,
+    ) -> SqlResult<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE quarantine_conflicts SET conflict_id=?1, local_revision=?2, base_revision=?3
+             WHERE conflict_id=?4 AND status='PENDING' AND local_revision=?5
+               AND EXISTS (SELECT 1 FROM files WHERE folder_id=?6 AND relative_path=?7 AND current_revision=?2)",
+            params![id,head,base,c.conflict_id,c.local_revision,c.folder_id,c.relative_path])?;
+        Ok(())
+    }
+
+    pub(crate) fn needs_conflict_refresh(&self) -> SqlResult<bool> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS (
+              SELECT 1 FROM quarantine_conflicts q JOIN files f USING (folder_id,relative_path)
+              WHERE q.status='PENDING' AND q.local_revision<>f.current_revision
+              UNION ALL
+              SELECT 1 FROM quarantine_conflicts WHERE status='PENDING'
+              GROUP BY folder_id,relative_path,remote_revision HAVING COUNT(*)>1
+            )",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn pending_file_count(&self) -> SqlResult<usize> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT count(*) FROM (SELECT folder_id,relative_path FROM quarantine_conflicts WHERE status='PENDING' GROUP BY folder_id,relative_path)",
+            [], |row| row.get::<_,i64>(0).map(|n| n as usize))
+    }
+
+    pub(crate) fn pending_versions(&self, folder: &str, path: &str) -> SqlResult<usize> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT count(*) FROM quarantine_conflicts WHERE status='PENDING' AND folder_id=?1 AND relative_path=?2",
+            params![folder,path], |row| row.get::<_,i64>(0).map(|n| n as usize))
+    }
+
+    pub(crate) fn already_staged(
+        &self,
+        folder: &str,
+        path: &str,
+        local: &str,
+        remote: &str,
+    ) -> SqlResult<bool> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM quarantine_conflicts WHERE status='PENDING' AND folder_id=?1 AND relative_path=?2 AND local_revision=?3
+            AND (remote_revision=?4 OR (SELECT manifest_hash FROM revisions WHERE revision_hash=remote_revision)
+                = (SELECT manifest_hash FROM revisions WHERE revision_hash=?4)))",
+            params![folder,path,local,remote], |row| row.get(0))
+    }
+
+    pub(crate) fn set_conflict_policy(
+        &self,
+        folder: &str,
+        policy: crate::state::ConflictPolicy,
+    ) -> SqlResult<bool> {
+        Ok(self.conn.lock().unwrap().execute(
+            "UPDATE folders SET conflict_policy=?2 WHERE folder_id=?1",
+            params![folder, policy.as_str()],
+        )? == 1)
     }
 
     pub fn list_pending_conflicts(&self) -> SqlResult<Vec<QuarantineConflict>> {

@@ -449,6 +449,9 @@ pub enum ConflictPolicy {
     Lww,
     /// Manual: bypass Tier 1 automated merge and always stage in virtual quarantine.
     Manual,
+    KeepBoth,
+    PreferLocal,
+    PreferRemote,
 }
 
 impl ConflictPolicy {
@@ -457,6 +460,9 @@ impl ConflictPolicy {
             Self::ThreeWayAuto => "THREE_WAY_AUTO",
             Self::Lww => "LWW",
             Self::Manual => "MANUAL",
+            Self::KeepBoth => "KEEP_BOTH",
+            Self::PreferLocal => "ACCEPT_LOCAL",
+            Self::PreferRemote => "ACCEPT_REMOTE",
         }
     }
 }
@@ -475,6 +481,9 @@ impl FromStr for ConflictPolicy {
             "THREE_WAY_AUTO" | "THREEWAYAUTO" | "AUTO" => Ok(ConflictPolicy::ThreeWayAuto),
             "LWW" | "LAST_WRITE_WINS" => Ok(ConflictPolicy::Lww),
             "MANUAL" => Ok(ConflictPolicy::Manual),
+            "KEEP_BOTH" => Ok(ConflictPolicy::KeepBoth),
+            "ACCEPT_LOCAL" => Ok(ConflictPolicy::PreferLocal),
+            "ACCEPT_REMOTE" => Ok(ConflictPolicy::PreferRemote),
             other => Err(format!("Unknown conflict policy: '{}'", other)),
         }
     }
@@ -521,7 +530,14 @@ impl fmt::Display for InvalidFieldError {
 impl std::error::Error for InvalidFieldError {}
 
 pub const SYNC_MODES: &[&str] = &["SendReceive", "SendOnly", "ReceiveOnly"];
-pub const CONFLICT_POLICIES: &[&str] = &["THREE_WAY_AUTO", "LWW", "MANUAL"];
+pub const CONFLICT_POLICIES: &[&str] = &[
+    "THREE_WAY_AUTO",
+    "LWW",
+    "MANUAL",
+    "KEEP_BOTH",
+    "ACCEPT_LOCAL",
+    "ACCEPT_REMOTE",
+];
 /// `random` is Syncthing's default; it is accepted for compatibility and pulls in
 /// alphabetical order.
 pub const PULL_ORDERS: &[&str] = &[

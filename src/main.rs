@@ -158,6 +158,8 @@ enum FolderCommands {
 
 #[derive(Subcommand, Debug)]
 enum ConflictCommands {
+    /// Verify and retire redundant entries without changing files or deleting saved versions
+    Reconcile,
     /// List all active quarantined conflicts awaiting user action
     List,
     /// Inspect 3-way diff for a conflict
@@ -419,8 +421,24 @@ async fn real_main(cli: Cli) -> Result<Outcome, Box<dyn std::error::Error + Send
             Ok(Outcome::Done)
         }
         Some(Commands::Conflicts { cmd }) => {
+            let _offline = if matches!(cmd, ConflictCommands::Reconcile) {
+                Some(synapse_core::InstanceLock::acquire(&config.home_dir)?)
+            } else {
+                None
+            };
             let storage = synapse_core::storage::StorageEngine::new(&config.home_dir)?;
             match cmd {
+                ConflictCommands::Reconcile => {
+                    let (tx, _) = tokio::sync::broadcast::channel(1);
+                    let engine =
+                        synapse_core::conflict::ConflictEngine::new(storage, tx, String::new());
+                    let retired = engine.reconcile_pending()?;
+                    println!(
+                        "Retired {} redundant records. {} files remain for review.",
+                        retired,
+                        engine.storage().pending_file_count()?
+                    );
+                }
                 ConflictCommands::List => {
                     let list = storage.list_pending_conflicts()?;
                     println!(

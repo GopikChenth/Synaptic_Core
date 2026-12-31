@@ -123,7 +123,7 @@ pub struct FolderDto {
 pub struct RegisterFolderRequest {
     pub folder_id: String,
     pub local_path: String,
-    #[serde(default = "default_policy")]
+    #[serde(default)]
     pub conflict_policy: String,
     pub sync_mode: Option<String>,
     pub pull_order: Option<String>,
@@ -354,6 +354,14 @@ impl ApiServer {
             .route("/api/v1/recoveries", get(list_deletion_recoveries))
             .route("/api/v1/recoveries/:id/undo", post(undo_deletion))
             .route("/api/v1/conflicts", get(list_conflicts))
+            .route(
+                "/api/v1/conflict-policies",
+                get(conflict_policies).post(set_conflict_policy),
+            )
+            .route(
+                "/api/v1/resolve-folder-conflicts",
+                post(resolve_folder_conflicts),
+            )
             .route("/api/v1/conflicts/:id", get(get_conflict_details))
             .route("/api/v1/conflicts/:id/base", get(get_conflict_base))
             .route("/api/v1/conflicts/:id/local", get(get_conflict_local))
@@ -533,11 +541,10 @@ async fn get_system_status(State(state): State<AppState>) -> impl IntoResponse {
         .storage()
         .list_folders()
         .unwrap_or_default();
-    let conflicts = state
-        .sync_engine
-        .storage()
-        .list_pending_conflicts()
-        .unwrap_or_default();
+    let pending_conflicts_count = match state.sync_engine.storage().pending_file_count() {
+        Ok(count) => count,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
     let peers = state.peer_count.load(std::sync::atomic::Ordering::Relaxed);
     let mem = get_resident_memory_bytes();
 
@@ -578,11 +585,12 @@ async fn get_system_status(State(state): State<AppState>) -> impl IntoResponse {
         sync_state,
         version: crate::VERSION.to_string(),
         monitored_folders_count: folders.len(),
-        pending_conflicts_count: conflicts.len(),
+        pending_conflicts_count,
         memory_footprint_bytes: mem,
         folder_states,
         lifecycle: state.sync_engine.lifecycle().get().as_str().to_string(),
     })
+    .into_response()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -775,6 +783,14 @@ async fn register_folder(
     State(state): State<AppState>,
     Json(payload): Json<RegisterFolderRequest>,
 ) -> impl IntoResponse {
+    let mut payload = payload;
+    if payload.conflict_policy.is_empty() {
+        payload.conflict_policy = match state.sync_engine.storage().get_folder(&payload.folder_id) {
+            Ok(Some(f)) => f.conflict_policy,
+            Ok(None) => default_policy(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+    }
     if let Err(invalid) = crate::state::validate_folder_config(
         &payload.conflict_policy,
         payload.sync_mode.as_deref(),
@@ -1607,6 +1623,25 @@ struct ConflictListEntry {
 }
 
 async fn list_conflicts(State(state): State<AppState>) -> impl IntoResponse {
+    let engine = state.sync_engine.clone();
+    if !matches!(
+        tokio::task::spawn_blocking(move || -> Result<(), crate::BoxError> {
+            // The startup pass already checked unchanged records. Only read payloads
+            // again when indexed heads moved or repeated deliveries are present.
+            if engine.storage().needs_conflict_refresh()? {
+                engine.conflict_engine().reconcile_pending()?;
+            }
+            Ok(())
+        })
+        .await,
+        Ok(Ok(_))
+    ) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not verify pending conflicts",
+        )
+            .into_response();
+    }
     let storage = state.sync_engine.storage();
     let list = storage.list_pending_conflicts().and_then(|list| {
         list.into_iter()
@@ -1836,6 +1871,88 @@ async fn get_conflict_diff(
         hunks,
     })
     .into_response()
+}
+
+async fn conflict_policies(State(state): State<AppState>) -> Response {
+    match state.sync_engine.storage().list_folders() {
+        Ok(folders) => Json(
+            folders
+                .into_iter()
+                .map(|f| (f.folder_id, f.conflict_policy))
+                .collect::<HashMap<_, _>>(),
+        )
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PolicyChange {
+    folder_id: String,
+    policy: String,
+}
+
+async fn set_conflict_policy(
+    State(state): State<AppState>,
+    Json(change): Json<PolicyChange>,
+) -> Response {
+    let Ok(policy) = change.policy.parse() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match state
+        .sync_engine
+        .storage()
+        .set_conflict_policy(&change.folder_id, policy)
+    {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct FolderResolution {
+    #[serde(default)]
+    deletion_group: bool,
+    folder_id: String,
+    conflict_ids: Vec<String>,
+    action: crate::conflict::ResolveAction,
+}
+
+async fn resolve_folder_conflicts(
+    State(state): State<AppState>,
+    Json(batch): Json<FolderResolution>,
+) -> Response {
+    if batch.conflict_ids.is_empty()
+        || batch.conflict_ids.len() > 1000
+        || matches!(batch.action, crate::conflict::ResolveAction::CustomMerge)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let req = ResolveRequest {
+            action: batch.action,
+            merged_content: None,
+        };
+        let mut resolved = 0usize;
+        for id in batch.conflict_ids {
+            match state.sync_engine.conflict_engine().resolve_checked(
+                &id,
+                &req,
+                Some(&batch.folder_id),
+                batch.deletion_group,
+            ) {
+                Ok(()) => resolved += 1,
+                Err(error) => warn!(%error,"Folder resolution skipped an entry"),
+            }
+        }
+        resolved
+    })
+    .await;
+    match result {
+        Ok(count) => Json(count).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn resolve_conflict(

@@ -471,6 +471,11 @@ impl SynapseCore {
         })?;
         let api_addr = api.local_addr();
 
+        let engine = self.sync_engine.clone();
+        tokio::task::spawn_blocking(move || match engine.conflict_engine().reconcile_pending() {
+            Ok(count) => tracing::info!(count, "Verified redundant quarantine records"),
+            Err(error) => tracing::warn!(%error,"Could not verify quarantine records"),
+        });
         self.p2p_manager.start_discovery(self.config.discovery_port);
         self.p2p_manager.start_presence_monitor();
 
